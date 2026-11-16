@@ -1871,6 +1871,48 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect("posts a question without blocking the turn when async questions are on", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClaudeHarness({
+        environment: { [ClaudeAdapter.CLAUDE_ASYNC_QUESTIONS_ENV]: "1" },
+      });
+      yield* h.startTurn("Deploy it.");
+      // Not forked: the callback must return without an answer.
+      const result = yield* h.claude.requestToolPermission({
+        toolName: "AskUserQuestion",
+        toolInput: {
+          questions: [
+            {
+              header: "Target",
+              question: "Where should this deploy?",
+              options: [
+                { label: "Production", description: "Deploy to production." },
+                { label: "Staging", description: "Deploy to staging." },
+              ],
+              multiSelect: false,
+            },
+          ],
+        },
+        toolUseID: "toolu_01AsyncQuestion",
+      });
+      assert.equal(result?.behavior, "deny");
+      assert.include(result?.behavior === "deny" ? result.message : "", "stays open");
+      const pending = yield* h.harness.awaitRequest((r) => r.kind === "user_input");
+      assert.equal(pending.kind, "user_input");
+      assert.equal(pending.status, "pending");
+      assert.deepEqual(pending.responseCapability, { type: "message" });
+      const cardEvent = yield* h.harness.awaitEventOf(
+        "turn_item.updated",
+        (event) => event.turnItem.type === "user_input_request",
+      );
+      assert.equal(cardEvent.turnItem.type, "user_input_request");
+      if (cardEvent.turnItem.type === "user_input_request") {
+        assert.equal(cardEvent.turnItem.responseMode, "message");
+        assert.equal(cardEvent.turnItem.status, "waiting");
+      }
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("resolves cached managed policy from the configured home through the real SDK", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
