@@ -5410,6 +5410,47 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it("reads long or structured Claude text as an answer, not a short progress note", () => {
+    assert.isFalse(ClaudeAdapter.claudeTextReadsAsAnswer("Now checking the deploy log."));
+    assert.isFalse(ClaudeAdapter.claudeTextReadsAsAnswer("- one\n- two"));
+    assert.isTrue(ClaudeAdapter.claudeTextReadsAsAnswer("x".repeat(400)));
+    assert.isTrue(
+      ClaudeAdapter.claudeTextReadsAsAnswer(
+        "## Shadow mode\n\nIt never places a bid, so it produces no sales or cost result for our choices at all.\n- It checks that our bids stay sane every day.\n- It shows where we disagree.",
+      ),
+    );
+  });
+
+  it.effect.each([
+    { setting: "1", expected: "final_answer" },
+    { setting: undefined, expected: undefined },
+  ])(
+    "tags a finished Claude answer as final_answer only when the setting is $setting",
+    ({ setting, expected }) =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness(
+          setting === undefined
+            ? {}
+            : { environment: { [ClaudeAdapter.CLAUDE_ANSWERS_VISIBLE_ENV]: setting } },
+        );
+        yield* h.startTurn("Explain shadow mode");
+        const answer = `## Shadow mode\n\n${"It never places a bid. ".repeat(20)}`;
+        yield* h.claude.emitAll([
+          F.assistantText(answer, { messageId: "answer-message", model: "claude-opus-5-5" }),
+          F.result({ result: "" }),
+        ]);
+        yield* h.awaitTerminal(1);
+        const replies = h.harness
+          .eventsOf("turn_item.updated")
+          .flatMap((event) =>
+            event.turnItem.type === "assistant_message" ? [event.turnItem] : [],
+          );
+        const last = replies.at(-1);
+        assert.equal(last?.status, "completed");
+        assert.equal(last?.type === "assistant_message" ? last.phase : undefined, expected);
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   // regression: #17270 root text_delta frames stream into one item before the completed snapshot
   it.effect("streams Claude assistant text deltas before the completed snapshot", () =>
     Effect.gen(function* () {
