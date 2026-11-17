@@ -5093,6 +5093,8 @@ function isClaudeLocalCommandEcho(message: SDKMessage): boolean {
   return typeof content === "string" && content.startsWith("<local-command-stdout>");
 }
 
+export const CLAUDE_BACKGROUND_COMMANDS_HOLD_ENV = "T3CODE_BACKGROUND_COMMANDS_HOLD";
+
 function claudePendingBackgroundTasksFromRoster(
   roster: ReadonlyMap<string, OrchestrationV2PendingBackgroundTask>,
   awaitedTaskIds: ReadonlySet<string>,
@@ -8021,6 +8023,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const userActionBackgroundTasksByNativeThread = yield* Ref.make(
           new Map<string, Set<string>>(),
         );
+        // Opt-in: a background command holds its thread like an awaited one until the agent
+        // releases it with t3_background_wait waiting:false (a dev server, a watcher).
+        const backgroundCommandsHold =
+          adapterOptions.environment[CLAUDE_BACKGROUND_COMMANDS_HOLD_ENV] === "1";
+        const releasedBackgroundTasksByNativeThread = new Map<string, Set<string>>();
         // Wake eligibility is separate from the Waiting roster. It survives empty
         // background_tasks_changed levels (SDK: empty level can precede task_notification) and
         // is consumed when the first idle notification is buffered/offered so duplicates cannot
@@ -8283,9 +8290,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           awaitedTaskIds: ReadonlySet<string>,
           userActionTaskIds: ReadonlySet<string>,
         ): ReadonlyArray<OrchestrationV2PendingBackgroundTask> => {
+          const released =
+            nativeThreadId === null
+              ? undefined
+              : releasedBackgroundTasksByNativeThread.get(nativeThreadId);
+          if (released !== undefined) {
+            for (const taskId of released) if (!roster.has(taskId)) released.delete(taskId);
+          }
           const tasks = claudePendingBackgroundTasksFromRoster(
             roster,
-            awaitedTaskIds,
+            backgroundCommandsHold
+              ? new Set([
+                  ...awaitedTaskIds,
+                  ...Array.from(roster.values())
+                    .filter(
+                      (task) => task.kind === "command" && released?.has(task.taskId) !== true,
+                    )
+                    .map((task) => task.taskId),
+                ])
+              : awaitedTaskIds,
             userActionTaskIds,
           );
           if (nativeThreadId === null) return tasks;
@@ -19982,6 +20005,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               const tasks = yield* readTasks;
               const { nativeThreadId, matched } = tasks;
               if (matched.length === 0) return tasks;
+              const released =
+                releasedBackgroundTasksByNativeThread.get(nativeThreadId) ?? new Set();
+              for (const taskId of matched) {
+                if (awaited) released.delete(taskId);
+                else released.add(taskId);
+              }
+              if (released.size > 0)
+                releasedBackgroundTasksByNativeThread.set(nativeThreadId, released);
+              else releasedBackgroundTasksByNativeThread.delete(nativeThreadId);
               if (awaited) {
                 yield* addTaskIdsToNativeThreadSet(
                   awaitedBackgroundTasksByNativeThread,
