@@ -6365,6 +6365,21 @@ function providerFailureFromApiRetry(message: SDKAPIRetryMessage): Orchestration
   });
 }
 
+export const CLAUDE_ANSWERS_VISIBLE_ENV = "T3CODE_CLAUDE_ANSWERS_VISIBLE";
+
+/**
+ * Claude has no answer phase, so clients fold every message but a turn's last under "Worked for".
+ * An answer followed by more work (a tool, a question card) then disappears. Opt-in: tag a finished
+ * message that reads as an answer, not a one-line progress note, as final_answer so it stays out.
+ */
+export function claudeTextReadsAsAnswer(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    trimmed.length >= 400 ||
+    (trimmed.length >= 150 && /^(?:#{1,6} |[-*] |\d+\. |\|)/m.test(trimmed))
+  );
+}
+
 function buildAssistantArtifacts(input: {
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
   readonly turnInput: ProviderAdapter.ProviderAdapterTurnInput;
@@ -6378,6 +6393,7 @@ function buildAssistantArtifacts(input: {
   // A streamed message keeps its first timestamp across updates.
   readonly createdAt?: DateTime.Utc;
   readonly finalAnswer?: boolean;
+  readonly answersVisible?: boolean;
 }): {
   readonly node: OrchestrationV2ExecutionNode;
   readonly message: OrchestrationV2ConversationMessage;
@@ -6456,6 +6472,9 @@ function buildAssistantArtifacts(input: {
       messageId,
       text: input.text,
       streaming,
+      ...(!streaming && input.answersVisible === true && claudeTextReadsAsAnswer(input.text)
+        ? { phase: "final_answer" as const }
+        : {}),
     },
   };
 }
@@ -12067,6 +12086,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         }) {
           const ordinal = yield* resolveItemOrdinal(input.context, input.nativeItemId);
           const artifacts = buildAssistantArtifacts({
+            answersVisible: adapterOptions.environment[CLAUDE_ANSWERS_VISIBLE_ENV] === "1",
             idAllocator,
             turnInput: input.context.input,
             providerTurnId: input.context.providerTurnId,
@@ -12603,6 +12623,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               input.context.assistant.fallbackNativeItemId,
             );
             const artifacts = buildAssistantArtifacts({
+              answersVisible: adapterOptions.environment[CLAUDE_ANSWERS_VISIBLE_ENV] === "1",
               idAllocator,
               turnInput: input.context.input,
               providerTurnId: input.context.providerTurnId,
