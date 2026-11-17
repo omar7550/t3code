@@ -7664,6 +7664,61 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect("holds background commands by default when T3CODE_BACKGROUND_COMMANDS_HOLD is on", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClaudeHarness({
+        environment: { [ClaudeAdapter.CLAUDE_BACKGROUND_COMMANDS_HOLD_ENV]: "1" },
+      });
+      const awaitTasks = h.runtime.awaitBackgroundTasks!;
+      const marks = (tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>) =>
+        tasks.map((t) => [t.taskId, t.awaited === true]);
+      let seenRosterEvents = 0;
+      const nextRoster = (
+        predicate: (tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>) => boolean,
+      ) =>
+        Effect.gen(function* () {
+          while (true) {
+            yield* h.harness.awaitMatchingEvent(() => rosterEvents(h).length > seenRosterEvents);
+            while (seenRosterEvents < rosterEvents(h).length) {
+              const tasks =
+                rosterEvents(h)[seenRosterEvents++]!.providerThread.pendingBackgroundTasks ?? [];
+              if (predicate(tasks)) return tasks;
+            }
+          }
+        });
+
+      yield* h.startTurn("Wait for the deploy in the background and start the dev server.");
+      yield* h.claude.emit(
+        F.bgTasksChanged(
+          ["deploy-wait", "dev-server"].map((task_id) => ({
+            task_id,
+            task_type: "local_bash",
+            description: task_id,
+          })),
+        ),
+      );
+      // Unmarked commands hold the thread without a t3_background_wait call.
+      assert.deepStrictEqual(marks(yield* nextRoster((tasks) => tasks.length === 2)), [
+        ["deploy-wait", true],
+        ["dev-server", true],
+      ]);
+      // The agent releases a dev server explicitly.
+      yield* awaitTasks({
+        providerThread: h.providerThread,
+        taskIds: ["dev-server"],
+        awaited: false,
+      });
+      assert.deepStrictEqual(
+        marks(yield* nextRoster((tasks) => tasks.some((task) => task.awaited !== true))),
+        [
+          ["deploy-wait", true],
+          ["dev-server", false],
+        ],
+      );
+      yield* h.finishTurn();
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it.effect(
     "matches background waits, wakes, restarts, and interrupts after init adopts a new session id",
     () =>
