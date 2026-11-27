@@ -2293,6 +2293,7 @@ it.effect("a linked question wakes its parent once and an answer withdraws the q
       );
       expect(wake.text).toContain(box.environmentId);
       expect(wake.text).toContain(remoteThreadId);
+      expect(wake.text).toContain("native question prompt tool");
       expect(wake.notification?.sourceRunId).toBe(parentRunId);
       expect(wake.notification?.source).toMatchObject({
         kind: "delegated_task",
