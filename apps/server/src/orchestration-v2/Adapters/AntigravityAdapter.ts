@@ -27,6 +27,7 @@ import {
   antigravitySteersWithPrompt,
   applyAntigravityAcpModelSelection,
   buildAntigravityPrompt,
+  isAntigravityWedgedPromptError,
   legacyAntigravityFamily,
   type AntigravityAcpRuntimeInput,
   waitForAntigravityProfileMcpServers,
@@ -514,6 +515,7 @@ export function makeAntigravityAcpAdapterFlavor(
     compactViaAdvertisedCommand: true,
     requiresSignIn: isAntigravitySignInRequiredError,
     promptFailure: antigravityPromptFailure,
+    restartRuntimeAfterPromptError: isAntigravityWedgedPromptError,
     checksVersionAtHandshake: true,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.
     promptInactivityTimeout: "15 minutes",
