@@ -752,3 +752,23 @@ export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravity
     );
   },
 );
+
+const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
+
+const ANTIGRAVITY_WEDGED_PROMPT_MARKERS = [
+  "the running prompt is waiting for a permission or question answer",
+  "answer it or send session/cancel, then send this prompt again",
+] as const;
+
+/**
+ * Antigravity rejects `session/prompt` when a prior prompt is still waiting for a permission or
+ * question answer. Once T3 finalizes that turn as failed, the question UI is gone and the running
+ * `agy acp` process keeps rejecting every subsequent prompt until the runtime is replaced.
+ */
+export function isAntigravityWedgedPromptError(error: unknown): boolean {
+  if (!isAcpRequestError(error)) {
+    return false;
+  }
+  const message = error.errorMessage.toLowerCase();
+  return ANTIGRAVITY_WEDGED_PROMPT_MARKERS.some((marker) => message.includes(marker));
+}
