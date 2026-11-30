@@ -23,6 +23,7 @@ import {
   antigravitySessionMeta,
   antigravitySessionMode,
   buildAntigravityPrompt,
+  isAntigravityWedgedPromptError,
   makeAntigravityAcpRuntime,
   readAntigravityProfileMcpNames,
 } from "./AntigravityAcpSupport.ts";
@@ -712,4 +713,28 @@ describe("readAntigravityProfileMcpNames", () => {
       expect(yield* collectDelays).toEqual(delays);
     }),
   );
+});
+
+describe("isAntigravityWedgedPromptError", () => {
+  it("matches Antigravity ACP waiting-for-answer prompt errors", () => {
+    const wedged = new EffectAcpErrors.AcpRequestError({
+      code: -32603,
+      errorMessage:
+        "Can't add this prompt to session 5319b3a3-6924-4e26-b844-377677f5d5d9: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again",
+    });
+    expect(isAntigravityWedgedPromptError(wedged)).toBe(true);
+  });
+
+  it("ignores unrelated ACP request errors and non-ACP errors", () => {
+    expect(
+      isAntigravityWedgedPromptError(
+        EffectAcpErrors.AcpRequestError.internalError("Temporary upstream failure"),
+      ),
+    ).toBe(false);
+    expect(
+      isAntigravityWedgedPromptError(
+        new Error("the running prompt is waiting for a permission or question answer"),
+      ),
+    ).toBe(false);
+  });
 });

@@ -3808,3 +3808,32 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
       }).pipe(Effect.provide(layerSession)),
   );
 });
+
+describe("AntigravityAdapterV2 flavor", () => {
+  const flavor = makeAntigravityAcpAdapterFlavor({
+    instanceId: ProviderInstanceId.make("antigravity-test"),
+    random: undefined as never,
+    fileSystem: undefined as never,
+    path: undefined as never,
+    host: undefined as never,
+    selfInvocation: undefined as never,
+    makeRuntime: () => Effect.die("not spawned in this test"),
+    withProcess: (_stop, task) => task,
+    defaultModel: Effect.undefined,
+  });
+
+  it("marks wedged waiting-for-answer prompt errors for runtime restart", () => {
+    const wedged = new EffectAcpErrors.AcpRequestError({
+      code: -32603,
+      errorMessage:
+        "Can't add this prompt to session 5319b3a3-6924-4e26-b844-377677f5d5d9: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again",
+    });
+    assert.strictEqual(flavor.restartRuntimeAfterPromptError?.(wedged), true);
+    assert.strictEqual(
+      flavor.restartRuntimeAfterPromptError?.(
+        EffectAcpErrors.AcpRequestError.internalError("Unrelated prompt error"),
+      ),
+      false,
+    );
+  });
+});
