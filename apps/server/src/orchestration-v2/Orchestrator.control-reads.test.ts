@@ -38,6 +38,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import * as Quiescence from "@t3tools/shared/Quiescence";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { resolveAgentTools } from "../mcp/resolveAgentTools.ts";
+import { SUBAGENT_SMART_MCPS_ENV } from "../mcp/smartSubagentMcps.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
@@ -3293,4 +3296,119 @@ it.effect(
       assert.deepEqual(warnings, []);
     }).pipe(Effect.provide(layer));
   },
+);
+
+it.effect("scopes delegated subagent MCPs to the task when T3CODE_SUBAGENT_SMART_MCPS=1", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const settingsService = yield* ServerSettings.ServerSettingsService;
+    yield* settingsService.updateSettings({
+      mcpServers: {
+        firecrawl: {
+          enabled: true,
+          transport: { type: "http", url: "https://mcp.firecrawl.dev/v2/mcp", headers: [] },
+        },
+        m365: {
+          enabled: true,
+          transport: { type: "stdio", command: "m365-mcp", args: [], env: [] },
+        },
+        netsuite: {
+          enabled: true,
+          transport: { type: "stdio", command: "netsuite-mcp", args: [], env: [] },
+        },
+      },
+    });
+    const projectId = ProjectId.make("project:smart-mcps");
+    const parentThreadId = ThreadId.make("thread:smart-mcps-parent");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-smart-mcps-parent"),
+      threadId: parentThreadId,
+      projectId,
+      title: "Parent thread",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("start-smart-mcps-parent"),
+      threadId: parentThreadId,
+      messageId: MessageId.make("message:smart-mcps-parent"),
+      text: "Delegate work",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const parentRun = (yield* projections.getThreadProjection(parentThreadId)).runs[0]!;
+    const previous = process.env[SUBAGENT_SMART_MCPS_ENV];
+    process.env[SUBAGENT_SMART_MCPS_ENV] = "1";
+    try {
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("delegate-smart-mcps-netsuite"),
+        parentThreadId,
+        parentRunId: parentRun.id,
+        parentNodeId: parentRun.rootNodeId!,
+        task: "Query NetSuite SuiteQL for open POs",
+        completionWake: "settled_only",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("delegate-smart-mcps-code"),
+        parentThreadId,
+        parentRunId: parentRun.id,
+        parentNodeId: parentRun.rootNodeId!,
+        task: "Fix unit test in src/utils.ts",
+        completionWake: "settled_only",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+    } finally {
+      if (previous === undefined) delete process.env[SUBAGENT_SMART_MCPS_ENV];
+      else process.env[SUBAGENT_SMART_MCPS_ENV] = previous;
+    }
+
+    const currentSettings = yield* settingsService.getSettings;
+    const parentProjection = yield* projections.getThreadProjection(parentThreadId);
+    assert.deepEqual(
+      resolveAgentTools(
+        currentSettings,
+        projectId,
+        parentProjection.thread.toolOverrides,
+      ).servers.map((server) => server.name),
+      ["firecrawl", "m365", "netsuite"],
+    );
+    const netsuiteTask = parentProjection.subagents.find((s) => s.prompt.includes("NetSuite"));
+    const codeTask = parentProjection.subagents.find((s) => s.prompt.includes("src/utils.ts"));
+    const netsuiteChild = (yield* projections.getThreadProjection(netsuiteTask!.childThreadId!))
+      .thread;
+    const codeChild = (yield* projections.getThreadProjection(codeTask!.childThreadId!)).thread;
+    assert.deepEqual(
+      resolveAgentTools(currentSettings, projectId, netsuiteChild.toolOverrides).servers.map(
+        (server) => server.name,
+      ),
+      ["netsuite"],
+    );
+    assert.deepEqual(
+      resolveAgentTools(currentSettings, projectId, codeChild.toolOverrides).servers.map(
+        (server) => server.name,
+      ),
+      [],
+    );
+  }).pipe(Effect.provide(layerTest)),
 );
