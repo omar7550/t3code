@@ -20,7 +20,12 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
-import { makeAcpAdapter, type AcpAdapterFlavor } from "@t3tools/provider-acp/server/adapter";
+import {
+  ACP_ANSWERS_VISIBLE_ENV,
+  acpTextReadsAsAnswer,
+  makeAcpAdapter,
+  type AcpAdapterFlavor,
+} from "@t3tools/provider-acp/server/adapter";
 import {
   acpRequestError,
   acpTransportError,
@@ -35,6 +40,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import {
   compactDynamicToolOutput,
@@ -609,6 +615,7 @@ const openRunningCommand = Effect.fn("openRunningCommand")(function* (
     command,
     prompts,
     awaitPromptSettled,
+    releaseFirstPrompt: Deferred.succeed(steered, undefined),
     releaseSteer: Deferred.succeed(releaseSteer, undefined),
   };
 });
@@ -2554,6 +2561,7 @@ describe("AntigravityAdapter work after the prompt ends", () => {
       yield* agy.awaitPromptSettled();
       assert.equal(agy.harness.subagents().at(-1)?.status, duringPrompt ? "idle" : "running");
       if (!duringPrompt) {
+        yield* Queue.take(agy.promptSettledWithBackgroundWork);
         yield* TestClock.adjust("10 minutes");
         yield* report;
         yield* agy.send(u.msg("The researcher found it."));
@@ -3836,4 +3844,149 @@ describe("AntigravityAdapterV2 flavor", () => {
       false,
     );
   });
+});
+
+describe("AntigravityAdapterV2 usage_update reply completion", () => {
+  it("classifies substantive ACP replies separately from short interim narration", () => {
+    assert.isFalse(acpTextReadsAsAnswer("Checking the logs now."));
+    assert.isFalse(
+      acpTextReadsAsAnswer("I'll check the logs and get right back to you with what I find.", {
+        hasDeferredBackgroundWork: true,
+      }),
+    );
+    assert.isTrue(acpTextReadsAsAnswer("x".repeat(400)));
+    assert.isTrue(
+      acpTextReadsAsAnswer(
+        `## Root cause\n\n- ${"Detailed finding with evidence from the server logs and process telemetry. ".repeat(3)}`,
+      ),
+    );
+    assert.isTrue(
+      acpTextReadsAsAnswer(
+        "Found the exact cause from your photo: `/etc/ssh/sshd_config: No such file or directory`. Run `sudo apt install openssh-server` and I can connect immediately.",
+        { hasDeferredBackgroundWork: true },
+      ),
+    );
+  });
+
+  const layerVisible = Layer.merge(
+    layerSession,
+    Layer.succeed(HostProcess.Environment, {
+      ...process.env,
+      [ACP_ANSWERS_VISIBLE_ENV]: "1",
+    }),
+  );
+
+  it.effect(
+    "completes an open assistant reply on usage_update while a background command holds the turn open",
+    () =>
+      Effect.gen(function* () {
+        const answer =
+          "Found the exact cause from your photo: `/etc/ssh/sshd_config: No such file or directory`. Run `sudo apt install openssh-server` and I will take over from there.";
+        const agy = yield* openRunningCommand({});
+        const turn = yield* agy.thread.startTurn("chart");
+        yield* agy.awaitPromptSettled();
+
+        yield* agy.send({
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "Checking background process and photo." },
+        });
+        yield* agy.send(u.msg(answer));
+        yield* agy.send(AGY_USAGE);
+
+        const completedReply = yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (event) =>
+            event.turnItem.type === "assistant_message" &&
+            event.turnItem.status === "completed" &&
+            event.turnItem.text === answer,
+        );
+        if (completedReply.turnItem.type === "assistant_message") {
+          assert.equal(completedReply.turnItem.text, answer);
+          assert.equal(completedReply.turnItem.status, "completed");
+          assert.equal(completedReply.turnItem.streaming, false);
+          assert.equal(completedReply.turnItem.phase, "final_answer");
+        }
+
+        yield* agy.send(u.cmdDone(agy.command));
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* turn.awaitTerminal()).status, "completed");
+      }).pipe(Effect.provide(layerVisible)),
+  );
+
+  it.effect(
+    "completes short interim narration on usage_update without tagging it final_answer",
+    () =>
+      Effect.gen(function* () {
+        const note = "Checking the logs now.";
+        const agy = yield* openRunningCommand({});
+        const turn = yield* agy.thread.startTurn("chart");
+        yield* agy.awaitPromptSettled();
+
+        yield* agy.send(u.msg(note));
+        yield* agy.send(AGY_USAGE);
+
+        const completedNote = yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (event) =>
+            event.turnItem.type === "assistant_message" &&
+            event.turnItem.status === "completed" &&
+            event.turnItem.text === note,
+        );
+        if (completedNote.turnItem.type === "assistant_message") {
+          assert.equal(completedNote.turnItem.status, "completed");
+          assert.equal(completedNote.turnItem.streaming, false);
+          assert.equal(completedNote.turnItem.phase, undefined);
+        }
+
+        yield* agy.send(u.cmdDone(agy.command));
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* turn.awaitTerminal()).status, "completed");
+      }).pipe(Effect.provide(layerVisible)),
+  );
+
+  it.effect(
+    "completes a substantive reply on usage_update even while session/prompt itself stays open for a background command",
+    () =>
+      Effect.gen(function* () {
+        const answer =
+          "Found the exact cause from your photo: `/etc/ssh/sshd_config: No such file or directory`. Run `sudo apt install openssh-server` and I will take over immediately.";
+        const agy = yield* openRunningCommand(
+          {},
+          {
+            agentVersion: "1.6.0",
+            holdsFirstPrompt: true,
+            skipInitialReply: true,
+            skipInitialUsage: true,
+          },
+        );
+        const turn = yield* agy.thread.startTurn("chart");
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (event) => event.turnItem.type === "command_execution",
+        );
+        yield* agy.send(u.msg(answer));
+        // Prompt has NOT settled (agy acp holds session/prompt open for the background command).
+        yield* agy.send(AGY_USAGE);
+
+        const completedReply = yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (event) =>
+            event.turnItem.type === "assistant_message" &&
+            event.turnItem.status === "completed" &&
+            event.turnItem.text === answer,
+        );
+        if (completedReply.turnItem.type === "assistant_message") {
+          assert.equal(completedReply.turnItem.text, answer);
+          assert.equal(completedReply.turnItem.status, "completed");
+          assert.equal(completedReply.turnItem.streaming, false);
+          assert.equal(completedReply.turnItem.phase, "final_answer");
+        }
+
+        yield* agy.send(u.cmdDone(agy.command));
+        yield* agy.releaseFirstPrompt;
+        assert.equal((yield* turn.awaitTerminal()).status, "completed");
+      }).pipe(Effect.provide(layerVisible)),
+  );
 });
