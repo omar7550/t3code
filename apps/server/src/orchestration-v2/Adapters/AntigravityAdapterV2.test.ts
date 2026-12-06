@@ -2068,6 +2068,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
   let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
   let requestPermission: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
+  let createElicitation: Parameters<RuntimeService["handleElicitation"]>[0] | undefined;
   const send = (update: EffectAcpSchema.SessionUpdate) =>
     sessionUpdate === undefined
       ? Effect.die("the adapter must handle session updates")
@@ -2086,6 +2087,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   const steered = yield* Deferred.make<void>();
   const releaseSteer = yield* Deferred.make<void>();
   let terminate: AntigravityAdapterV2RuntimeInput["onTermination"];
+  let onOutgoingResponse: AntigravityAdapterV2RuntimeInput["onOutgoingResponse"];
   const usage = { sessionUpdate: "usage_update", used: 9000, size: 1048576 } as const;
   const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
   const scheduledFinalizes = yield* Queue.unbounded<Duration.Input>();
@@ -2102,6 +2104,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     continuationRequests: { offer: (request) => Effect.sync(() => void offers.push(request)) },
     makeRuntime: (input) => {
       terminate = input.onTermination;
+      onOutgoingResponse = input.onOutgoingResponse;
       return makeAntigravityAcpRuntime({
         ...input,
         childProcessSpawner,
@@ -2129,6 +2132,10 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
             Effect.sync(() => {
               requestPermission = handler;
             }).pipe(Effect.andThen(runtime.handleRequestPermission(handler))),
+          handleElicitation: (handler) =>
+            Effect.sync(() => {
+              createElicitation = handler;
+            }).pipe(Effect.andThen(runtime.handleElicitation(handler))),
           prompt: (payload, promptOptions) =>
             Effect.gen(function* () {
               prompts.push({ prompt: payload.prompt, released: promptOptions?.released });
@@ -2373,9 +2380,18 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     requestPermission: (...args: Parameters<NonNullable<typeof requestPermission>>) =>
       requestPermission === undefined
         ? Effect.die("the adapter must handle permission requests")
-        : requestPermission(...args),
+        : requestPermission(...args).pipe(
+            Effect.tap(() => onOutgoingResponse?.(args[1].requestId) ?? Effect.void),
+          ),
+    createElicitation: (...args: Parameters<NonNullable<typeof createElicitation>>) =>
+      createElicitation === undefined
+        ? Effect.die("the adapter must handle elicitation requests")
+        : createElicitation(...args).pipe(
+            Effect.tap(() => onOutgoingResponse?.(args[1].requestId) ?? Effect.void),
+          ),
     cancels: () => cancels,
     prompts,
+    releaseFirstPrompt: Deferred.succeed(steered, undefined),
     releaseSteer: Deferred.succeed(releaseSteer, undefined),
     runtimeDies: Effect.suspend(
       () =>
@@ -3656,6 +3672,204 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
           yield* Fiber.join(stop);
           const run = yield* until((event) => event.type === "turn.terminal");
           assert.deepEqual(steerEvents(run), [[steerId, "pending", false]]);
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "declines steerTurn while an ask_question elicitation is pending so the session does not wedge",
+      () =>
+        Effect.gen(function* () {
+          const opened = yield* openSessionWithRunningCommand(
+            {},
+            undefined,
+            { agentVersion: "1.5.11", holdsFirstPrompt: true },
+            { initialToolCalls: [], skipInitialReply: true, skipInitialUsage: true },
+          );
+          const { session, providerThread, usage, send, startTurn, until, createElicitation } =
+            opened;
+
+          yield* startTurn(1, false);
+          yield* send({
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "text", text: "Need a user decision." },
+          });
+          const started = yield* until(
+            (event) => event.type === "turn_item.updated" && event.turnItem.type === "reasoning",
+          );
+          const providerTurnId = started.flatMap((event) =>
+            event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+          )[0]!;
+
+          const elicitation = yield* createElicitation(
+            {
+              sessionId: "mock-session-1",
+              mode: "form",
+              message: "The agent has 1 question.",
+              requestedSchema: {
+                type: "object",
+                properties: {
+                  q0: {
+                    type: "string",
+                    title: "Which lane should we update?",
+                    oneOf: [
+                      { const: "east", title: "East" },
+                      { const: "west", title: "West" },
+                    ],
+                  },
+                },
+                required: ["q0"],
+              },
+            } as EffectAcpSchema.CreateElicitationRequest,
+            { requestId: "elicit-1", method: "elicitation/create" },
+          ).pipe(Effect.forkScoped({ startImmediately: true }));
+
+          const asked = yield* until(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "user_input_request" &&
+              event.turnItem.status === "waiting",
+          );
+          const questionItem = asked.findLast(
+            (event) =>
+              event.type === "turn_item.updated" && event.turnItem.type === "user_input_request",
+          );
+          assert.isDefined(questionItem);
+          if (
+            questionItem?.type !== "turn_item.updated" ||
+            questionItem.turnItem.type !== "user_input_request"
+          ) {
+            return;
+          }
+
+          const declined = yield* session
+            .steerTurn({
+              threadId: ThreadId.make("thread-antigravity-wake"),
+              runId: RunId.make("run-antigravity-wake-1"),
+              providerThread,
+              providerTurnId,
+              message: makeSteerMessage(
+                MessageId.make("message-antigravity-steer-during-question"),
+                "Forwarded update while question is open",
+              ),
+            })
+            .pipe(Effect.flip);
+          assert.equal(declined._tag, "ProviderAdapterSteerDeclinedError");
+          assert.lengthOf(opened.prompts, 1, "must not send session/prompt while question is open");
+
+          yield* session.respondToRuntimeRequest({
+            requestId: questionItem.turnItem.requestId,
+            answers: { q0: "east" },
+          });
+          assert.deepEqual(yield* Fiber.join(elicitation), {
+            action: "accept",
+            content: { q0: "east" },
+          });
+          yield* send({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Updated East." },
+          });
+          yield* send(usage);
+          yield* opened.releaseFirstPrompt;
+          const terminal = (yield* until((event) => event.type === "turn.terminal")).at(-1);
+          assert.equal(terminal?.type === "turn.terminal" && terminal.status, "completed");
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "declines steerTurn while a permission request is pending so the session does not wedge",
+      () =>
+        Effect.gen(function* () {
+          const opened = yield* openSessionWithRunningCommand(
+            {},
+            undefined,
+            { agentVersion: "1.5.11", holdsFirstPrompt: true },
+            {
+              initialToolCalls: [],
+              skipInitialReply: true,
+              skipInitialUsage: true,
+              runtimeMode: "approval-required",
+            },
+          );
+          const { session, providerThread, usage, send, startTurn, until, requestPermission } =
+            opened;
+
+          yield* startTurn(1, false);
+          yield* send({
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "text", text: "Need permission." },
+          });
+          const started = yield* until(
+            (event) => event.type === "turn_item.updated" && event.turnItem.type === "reasoning",
+          );
+          const providerTurnId = started.flatMap((event) =>
+            event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+          )[0]!;
+
+          const permission = yield* requestPermission(
+            {
+              sessionId: "mock-session-1",
+              toolCall: {
+                toolCallId: "call_confirm",
+                kind: "execute",
+                title: "rm -rf /tmp/demo",
+                status: "pending",
+              },
+              options: [
+                { optionId: "allow", name: "Allow", kind: "allow_once" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" },
+              ],
+            },
+            { requestId: "perm-1", method: "session/request_permission" },
+          ).pipe(Effect.forkScoped({ startImmediately: true }));
+
+          const asked = yield* until(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "approval_request" &&
+              event.turnItem.status === "waiting",
+          );
+          const approvalItem = asked.findLast(
+            (event) =>
+              event.type === "turn_item.updated" && event.turnItem.type === "approval_request",
+          );
+          assert.isDefined(approvalItem);
+          if (
+            approvalItem?.type !== "turn_item.updated" ||
+            approvalItem.turnItem.type !== "approval_request"
+          ) {
+            return;
+          }
+
+          const declined = yield* session
+            .steerTurn({
+              threadId: ThreadId.make("thread-antigravity-wake"),
+              runId: RunId.make("run-antigravity-wake-1"),
+              providerThread,
+              providerTurnId,
+              message: makeSteerMessage(
+                MessageId.make("message-antigravity-steer-during-permission"),
+                "Follow up while permission is open",
+              ),
+            })
+            .pipe(Effect.flip);
+          assert.equal(declined._tag, "ProviderAdapterSteerDeclinedError");
+          assert.lengthOf(
+            opened.prompts,
+            1,
+            "must not send session/prompt while permission is open",
+          );
+
+          yield* session.respondToRuntimeRequest({
+            requestId: approvalItem.turnItem.requestId,
+            decision: "accept",
+          });
+          assert.deepEqual(yield* Fiber.join(permission), {
+            outcome: { outcome: "selected", optionId: "allow" },
+          });
+          yield* send(usage);
+          yield* opened.releaseFirstPrompt;
+          const terminal = (yield* until((event) => event.type === "turn.terminal")).at(-1);
+          assert.equal(terminal?.type === "turn.terminal" && terminal.status, "completed");
         }).pipe(Effect.provide(layerSession)),
     );
   });

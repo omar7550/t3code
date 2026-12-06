@@ -12065,10 +12065,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       error.success._tag === "AcpRequestError" &&
                       error.success.code === -32800);
                   const failure = Cause.squash(cause);
+                  const hasOpenTurnRequests = Array.from(
+                    (yield* Ref.get(pendingRuntimeRequests)).values(),
+                  ).some(
+                    (request) => request.runtimeRequest.providerTurnId === context.providerTurnId,
+                  );
+                  if (!interrupted && hasOpenTurnRequests) {
+                    yield* cancelPendingRuntimeRequests({ stopMcpCalls: false });
+                  }
                   // A resumed prompt stands in for an outcome failure, which always restarts.
                   if (
                     !interrupted &&
                     (context.outcomeResumed ||
+                      hasOpenTurnRequests ||
                       flavor.restartRuntimeAfterPromptError?.(failure) === true)
                   ) {
                     yield* requireRuntimeRestart;
@@ -12666,7 +12675,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const steered = yield* runRuntimeCallbackAtGeneration(
                 generation,
                 Effect.gen(function* () {
-                  if (context.finalized || context.interrupted) return false;
+                  if (context.finalized || context.interrupted) return "ended" as const;
+                  // Prompt-steering ACP agents (such as Antigravity) reject a second
+                  // `session/prompt` while waiting for a permission or question answer,
+                  // failing the active turn and wedging the session. Decline so orchestration
+                  // queues the follow-up message after the active turn instead.
+                  for (const pending of (yield* Ref.get(pendingRuntimeRequests)).values()) {
+                    if (pending.runtimeRequest.providerTurnId === context.providerTurnId) {
+                      return "declined" as const;
+                    }
+                  }
                   const compactionMarker = (yield* Ref.get(compactionMarkers)).get(
                     context.nativeThreadId,
                   );
@@ -12882,10 +12900,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     },
                   ).pipe(Effect.forkIn(sessionScope));
                   yield* Deferred.succeed(released, undefined);
-                  return true;
+                  return "steered" as const;
                 }),
               );
-              if (!Option.contains(steered, true)) return undefined;
+              if (Option.contains(steered, "declined")) {
+                return yield* new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+                  driver,
+                  providerThreadId: turnInput.providerThread.id,
+                  providerTurnId: turnInput.providerTurnId,
+                });
+              }
+              if (!Option.contains(steered, "steered")) return undefined;
               const promptDispatched = context.promptDispatched;
               // The provider prompt lives on if its caller stops waiting for dispatch.
               return yield* Effect.raceFirst(
@@ -13320,7 +13345,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             (effect, turnInput) =>
               effect.pipe(
                 Effect.mapError((cause) =>
-                  cause._tag === "ProviderAdapterSteerRunUnsupportedError"
+                  cause._tag === "ProviderAdapterSteerRunUnsupportedError" ||
+                  cause._tag === "ProviderAdapterSteerDeclinedError"
                     ? cause
                     : new ProviderAdapter.ProviderAdapterSteerRunError({
                         driver,
