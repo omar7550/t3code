@@ -68,6 +68,10 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as McpGateway from "../mcp/McpGateway.ts";
 import { agentTools, resolveAgentTools } from "../mcp/resolveAgentTools.ts";
 import {
+  isSmartSubagentMcpsEnabled,
+  selectSubagentToolOverrides,
+} from "../mcp/smartSubagentMcps.ts";
+import {
   environmentReferenceNames,
   expandEnvironmentReferences,
 } from "../mcp/mcpEnvironmentReferences.ts";
@@ -617,6 +621,25 @@ export const layerWithOptions = (
                 ).flatMap(([name, config]) => (config.transport ? [name] : [])),
               ),
             };
+            const effectiveToolOverrides =
+              isSmartSubagentMcpsEnabled() &&
+              thread.lineage.relationshipToParent === "subagent" &&
+              thread.toolOverrides?.mcpServers === undefined
+                ? selectSubagentToolOverrides({
+                    settings,
+                    projectId: thread.projectId,
+                    parentToolOverrides: thread.toolOverrides,
+                    inheritParentMcpOverrides: false,
+                    task: yield* projectionStore.getThreadRecords(threadId, ["messages"]).pipe(
+                      Effect.map(
+                        (records) =>
+                          records.messages.find((message) => message.role === "user")?.text ?? "",
+                      ),
+                      Effect.orElseSucceed(() => ""),
+                    ),
+                    title: thread.title,
+                  })
+                : thread.toolOverrides;
             const entries = Object.values(settings.projectSettingsOverrides);
             const browserOverridden = entries.some(
               (entry) => entry.enableAgentBrowserAccess !== undefined,
@@ -639,7 +662,7 @@ export const layerWithOptions = (
                   // Project tool settings are keyed by id, so they apply without the project.
                   tools: yield* withEnvironmentReferences(
                     threadId,
-                    resolveAgentTools(settings, thread.projectId, thread.toolOverrides),
+                    resolveAgentTools(settings, thread.projectId, effectiveToolOverrides),
                   ),
                 };
             }
@@ -650,7 +673,7 @@ export const layerWithOptions = (
               device: settings.enableDeviceSupport && effective.enableAgentDeviceAccess,
               tools: yield* withEnvironmentReferences(
                 threadId,
-                resolveAgentTools(settings, thread.projectId, thread.toolOverrides),
+                resolveAgentTools(settings, thread.projectId, effectiveToolOverrides),
               ),
             };
           }).pipe(
