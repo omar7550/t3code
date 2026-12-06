@@ -19,6 +19,7 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import {
   compactDynamicToolOutput,
@@ -50,7 +51,11 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
-import { makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
+import {
+  ACP_ANSWERS_VISIBLE_ENV,
+  acpTextReadsAsAnswer,
+  makeAcpAdapterV2,
+} from "@t3tools/provider-acp/server/adapter";
 import { makeAntigravityAcpRuntime } from "../../provider/acp/AntigravityAcpSupport.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
 import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
@@ -3904,8 +3909,15 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       });
       if (duringPrompt) yield* report;
 
-      const { usage, offers, send, startTurn, until, throughPromptSettled } =
-        yield* openSessionWithRunningCommand({}, profile);
+      const {
+        usage,
+        offers,
+        send,
+        startTurn,
+        until,
+        throughPromptSettled,
+        promptSettledWithBackgroundWork,
+      } = yield* openSessionWithRunningCommand({}, profile, undefined, {});
       yield* startTurn(1, false);
       const statuses = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) =>
         events.flatMap((event) =>
@@ -3914,6 +3926,7 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       const prompt = yield* throughPromptSettled;
       assert.equal(statuses(prompt).at(-1), duringPrompt ? "idle" : "running");
       if (!duringPrompt) {
+        yield* Queue.take(promptSettledWithBackgroundWork);
         yield* TestClock.adjust("10 minutes");
         yield* report;
         yield* send({
@@ -6231,5 +6244,224 @@ describe("AntigravityAdapterV2 mid-turn restart recovery", () => {
       assert.equal(secondTerminal.status, "completed");
       assert.deepEqual(ops, [...expectedOps]);
     }).pipe(Effect.provide(layerSession)),
+  );
+});
+
+describe("AntigravityAdapterV2 usage_update reply completion", () => {
+  it("classifies substantive ACP replies separately from short interim narration", () => {
+    assert.isFalse(acpTextReadsAsAnswer("Checking the logs now."));
+    assert.isFalse(
+      acpTextReadsAsAnswer("I'll check the logs and get right back to you with what I find.", {
+        hasDeferredBackgroundWork: true,
+      }),
+    );
+    assert.isTrue(acpTextReadsAsAnswer("x".repeat(400)));
+    assert.isTrue(
+      acpTextReadsAsAnswer(
+        `## Root cause\n\n- ${"Detailed finding with evidence from the server logs and process telemetry. ".repeat(3)}`,
+      ),
+    );
+    assert.isTrue(
+      acpTextReadsAsAnswer(
+        "Found the exact cause from your photo: `/etc/ssh/sshd_config: No such file or directory`. Run `sudo apt install openssh-server` and I can connect immediately.",
+        { hasDeferredBackgroundWork: true },
+      ),
+    );
+  });
+
+  it.effect(
+    "completes an open assistant reply on usage_update while a background command holds the turn open",
+    () =>
+      Effect.gen(function* () {
+        const answer =
+          "Found the exact cause from your photo: `/etc/ssh/sshd_config: No such file or directory`. Run `sudo apt install openssh-server` and I will take over from there.";
+        const { command, usage, send, startTurn, until, throughPromptSettled } =
+          yield* openSessionWithRunningCommand();
+        yield* startTurn(1, false);
+        yield* throughPromptSettled;
+
+        yield* send({
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "Checking background process and photo." },
+        });
+        yield* send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: answer },
+        });
+        yield* send(usage);
+
+        const completedEvents = yield* until(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "assistant_message" &&
+            event.turnItem.status === "completed",
+        );
+        const completedReply = completedEvents.findLast(
+          (event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "assistant_message",
+        );
+        assert.isDefined(completedReply);
+        if (
+          completedReply?.type === "turn_item.updated" &&
+          completedReply.turnItem.type === "assistant_message"
+        ) {
+          assert.equal(completedReply.turnItem.text, answer);
+          assert.equal(completedReply.turnItem.status, "completed");
+          assert.equal(completedReply.turnItem.streaming, false);
+          assert.equal(completedReply.turnItem.phase, "final_answer");
+        }
+
+        // Complete the background command so the turn settles cleanly.
+        yield* send({
+          sessionUpdate: "tool_call_update",
+          ...command,
+          status: "completed",
+          rawOutput: { output: "done", exit_code: 0 },
+        });
+        yield* send(usage);
+        yield* TestClock.adjust("3 seconds");
+        const terminal = (yield* until((event) => event.type === "turn.terminal")).findLast(
+          (event) => event.type === "turn.terminal",
+        );
+        assert.equal(terminal?.type === "turn.terminal" ? terminal.status : undefined, "completed");
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            layerSession,
+            Layer.succeed(HostProcess.Environment, {
+              ...process.env,
+              [ACP_ANSWERS_VISIBLE_ENV]: "1",
+            }),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "completes short interim narration on usage_update without tagging it final_answer",
+    () =>
+      Effect.gen(function* () {
+        const note = "Checking the logs now.";
+        const { command, usage, send, startTurn, until, throughPromptSettled } =
+          yield* openSessionWithRunningCommand();
+        yield* startTurn(1, false);
+        yield* throughPromptSettled;
+
+        yield* send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: note },
+        });
+        yield* send(usage);
+
+        const completedEvents = yield* until(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "assistant_message" &&
+            event.turnItem.status === "completed",
+        );
+        const completedNote = completedEvents.findLast(
+          (event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "assistant_message",
+        );
+        assert.isDefined(completedNote);
+        if (
+          completedNote?.type === "turn_item.updated" &&
+          completedNote.turnItem.type === "assistant_message"
+        ) {
+          assert.equal(completedNote.turnItem.status, "completed");
+          assert.equal(completedNote.turnItem.streaming, false);
+          assert.equal(completedNote.turnItem.phase, undefined);
+        }
+
+        yield* send({
+          sessionUpdate: "tool_call_update",
+          ...command,
+          status: "completed",
+          rawOutput: { output: "done", exit_code: 0 },
+        });
+        yield* send(usage);
+        yield* TestClock.adjust("3 seconds");
+        yield* until((event) => event.type === "turn.terminal");
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            layerSession,
+            Layer.succeed(HostProcess.Environment, {
+              ...process.env,
+              [ACP_ANSWERS_VISIBLE_ENV]: "1",
+            }),
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "completes a substantive reply on usage_update even while session/prompt itself stays open for a background command",
+    () =>
+      Effect.gen(function* () {
+        const answer =
+          "Found the exact cause from your photo: `/etc/ssh/sshd_config: No such file or directory`. Run `sudo apt install openssh-server` and I will take over immediately.";
+        const { command, usage, send, startTurn, until, releaseFirstPrompt } =
+          yield* openSessionWithRunningCommand(
+            {},
+            undefined,
+            { agentVersion: "1.6.0", holdsFirstPrompt: true },
+            { skipInitialReply: true, skipInitialUsage: true },
+          );
+        yield* startTurn(1, false);
+        yield* until(
+          (event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "command_execution",
+        );
+        yield* send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: answer },
+        });
+        // Prompt has NOT settled (agy acp holds session/prompt open for the background command).
+        yield* send(usage);
+
+        const completedEvents = yield* until(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "assistant_message" &&
+            event.turnItem.status === "completed",
+        );
+        const completedReply = completedEvents.findLast(
+          (event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "assistant_message",
+        );
+        assert.isDefined(completedReply);
+        if (
+          completedReply?.type === "turn_item.updated" &&
+          completedReply.turnItem.type === "assistant_message"
+        ) {
+          assert.equal(completedReply.turnItem.text, answer);
+          assert.equal(completedReply.turnItem.status, "completed");
+          assert.equal(completedReply.turnItem.streaming, false);
+          assert.equal(completedReply.turnItem.phase, "final_answer");
+        }
+
+        yield* send({
+          sessionUpdate: "tool_call_update",
+          ...command,
+          status: "completed",
+          rawOutput: { output: "done", exit_code: 0 },
+        });
+        yield* releaseFirstPrompt;
+        const terminal = (yield* until((event) => event.type === "turn.terminal")).findLast(
+          (event) => event.type === "turn.terminal",
+        );
+        assert.equal(terminal?.type === "turn.terminal" ? terminal.status : undefined, "completed");
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            layerSession,
+            Layer.succeed(HostProcess.Environment, {
+              ...process.env,
+              [ACP_ANSWERS_VISIBLE_ENV]: "1",
+            }),
+          ),
+        ),
+      ),
   );
 });

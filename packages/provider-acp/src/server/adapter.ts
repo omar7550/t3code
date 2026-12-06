@@ -2729,6 +2729,26 @@ function shouldPersistToolUpdate(
   return persist;
 }
 
+export const ACP_ANSWERS_VISIBLE_ENV = "T3CODE_ACP_ANSWERS_VISIBLE";
+
+/** Tag substantive replies as `final_answer` when opted in so open-turn wakes don't fold them. */
+export function acpTextReadsAsAnswer(
+  text: string,
+  options?: { readonly hasDeferredBackgroundWork?: boolean },
+): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length >= 400) return true;
+  if (trimmed.length >= 150 && /^(?:#{1,6} |[-*] |\d+\. |\|)/m.test(trimmed)) return true;
+  if (
+    options?.hasDeferredBackgroundWork === true &&
+    trimmed.length >= 120 &&
+    !looksLikeInterimNarration(trimmed)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
   options: AcpAdapterV2Options,
 ) {
@@ -2755,6 +2775,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
   const resolveExecutable = yield* SpawnExecutableResolution;
   const hostPlatform = yield* HostProcess.Platform;
   const hostEnvironment = yield* HostProcess.Environment;
+  const acpAnswersVisible = hostEnvironment[ACP_ANSWERS_VISIBLE_ENV] === "1";
   // Absolute paths for the user's stdio servers; one not found is sent as typed.
   // Each server's own env (a PATH of its own, say) applies to finding its command.
   const resolveCommands = (session: McpProviderSession.McpProviderSessionConfig | undefined) =>
@@ -7946,6 +7967,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if (update.sessionUpdate === "usage_update") {
                 context.replyOpen = false;
                 yield* reconcileOutlivingSubagents(context);
+                if (!context.finalized) {
+                  yield* closeTextStream(context, "reasoning");
+                  const activeAssistant = context.assistant.current;
+                  if (
+                    activeAssistant !== null &&
+                    acpAnswersVisible &&
+                    acpTextReadsAsAnswer(activeAssistant.text, {
+                      hasDeferredBackgroundWork: hasDeferredBackgroundWork(context),
+                    })
+                  ) {
+                    activeAssistant.finalAnswer = true;
+                  }
+                  yield* closeTextStream(context, "assistant");
+                }
                 yield* rearmDeferredFinalize(context);
                 yield* scheduleUnsettledReplyVerification(context);
               } else if (acpRootSessionUpdateIngestsOutput(notification)) {
