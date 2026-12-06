@@ -12375,10 +12375,19 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       error.success._tag === "AcpRequestError" &&
                       error.success.code === -32800);
                   const failure = Cause.squash(cause);
+                  const hasOpenTurnRequests = Array.from(
+                    (yield* Ref.get(pendingRuntimeRequests)).values(),
+                  ).some(
+                    (request) => request.runtimeRequest.providerTurnId === context.providerTurnId,
+                  );
+                  if (!interrupted && hasOpenTurnRequests) {
+                    yield* cancelPendingRuntimeRequests({ stopMcpCalls: false });
+                  }
                   // A resumed prompt stands in for an outcome failure.
                   if (
                     !interrupted &&
                     (context.outcomeResumed ||
+                      hasOpenTurnRequests ||
                       flavor.restartRuntimeAfterPromptError?.(failure) === true)
                   ) {
                     yield* requireRuntimeRestart;
