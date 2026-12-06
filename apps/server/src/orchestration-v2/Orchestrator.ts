@@ -301,6 +301,10 @@ import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
+import {
+  isSmartSubagentMcpsEnabled,
+  selectSubagentToolOverrides,
+} from "../mcp/smartSubagentMcps.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -12134,8 +12138,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.title === undefined ? {} : { title: command.title }),
         ordinal: (yield* subagentCount(command.parentThreadId)) + 1,
       });
-      const childThread: OrchestrationV2AppThread = {
-        ...makeSubagentChildThread({
+      const smartToolOverrides = isSmartSubagentMcpsEnabled()
+        ? selectSubagentToolOverrides({
+            settings: yield* serverSettings.getSettings.pipe(Effect.orDie),
+            projectId: parentProjection.thread.projectId,
+            parentToolOverrides: parentProjection.thread.toolOverrides,
+            inheritParentMcpOverrides: parentProjection.thread.lineage.parentThreadId === null,
+            task: command.task,
+            ...(command.title === undefined ? {} : { title: command.title }),
+          })
+        : parentProjection.thread.toolOverrides;
+      const { toolOverrides: _inheritedToolOverrides, ...baseChildThread } =
+        makeSubagentChildThread({
           parentThread: parentProjection.thread,
           childThreadId,
           parentNodeId: taskNodeId,
@@ -12146,7 +12160,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           now,
           createdBy: command.createdBy,
           creationSource: command.creationSource,
-        }),
+        });
+      const childThread: OrchestrationV2AppThread = {
+        ...baseChildThread,
+        ...(smartToolOverrides === undefined ? {} : { toolOverrides: smartToolOverrides }),
         runtimeMode: command.runtimeMode,
         interactionMode: command.interactionMode,
         ...(command.workspaceStrategy === undefined ? {} : { branch: null, worktreePath: null }),
