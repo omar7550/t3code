@@ -2100,9 +2100,10 @@ export const readAntigravityExecutedModel = Effect.fn("readAntigravityExecutedMo
 );
 
 /**
- * True when `agy` still owes a reply: to a queued or dequeued high-priority wake, or to a tool
- * result that compaction followed. A bare tool result does not count, because a released command
- * or a worker continuation can end the turn on one.
+ * True when `agy` still owes a reply: to a queued or dequeued high-priority wake, to a tool
+ * result that compaction followed, or (when `includePendingUserInput` is set) to a trailing
+ * `USER_INPUT` step. A bare tool result does not count, because a released command or a worker
+ * continuation can end the turn on one.
  * Fails closed when records are missing, linked, or unreadable.
  */
 export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingReply")(
@@ -2110,6 +2111,7 @@ export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingRepl
     readonly profileDirectory: string;
     readonly sessionId: string;
     readonly promptSentAt?: number | undefined;
+    readonly includePendingUserInput?: boolean;
   }) {
     if (!NATIVE_ID.test(input.sessionId)) return false;
     const read = async (): Promise<boolean> => {
@@ -2127,6 +2129,7 @@ export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingRepl
       if (lastStep.compacted && !NON_TOOL_RESULT_STEP_TYPES.has(lastStep.type)) {
         return lastStep.status === "DONE" || lastStep.status === "ERROR" || isRunningStep(lastStep);
       }
+      if (input.includePendingUserInput === true && lastStep.type === "USER_INPUT") return true;
       if (lastStep.type !== "SYSTEM_MESSAGE") return false;
       return (
         lastStep.content === undefined ||

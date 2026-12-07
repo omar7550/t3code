@@ -571,11 +571,14 @@ export function makeAntigravityAcpAdapterFlavor(
               profileDirectory,
               makeAntigravitySubagentTranscriptBatch(),
             ),
-          hasPendingReply: (sessionId, promptSentAt) =>
+          hasPendingReply: (sessionId, promptSentAt, pendingOptions) =>
             readAntigravityPendingReply({
               profileDirectory,
               sessionId,
               promptSentAt,
+              ...(pendingOptions?.includePendingUserInput === true
+                ? { includePendingUserInput: true }
+                : {}),
             }),
           backgroundTaskToolCallId: (sessionId, taskId) =>
             readAntigravityBackgroundTaskToolCallId({ profileDirectory, sessionId, taskId }),
