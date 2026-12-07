@@ -356,12 +356,99 @@ describe("CLIProxyAPI built-in management API", () => {
     }),
   );
 
+  it.effect("reads an Antigravity account's quota summary and skips disabled buckets", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        accounts: [
+          {
+            id: "antigravity-a.json",
+            auth_index: "ag1",
+            provider: "antigravity",
+            email: "a@example.com",
+            project_id: "aicode-consumers",
+          } as (typeof accounts)[number],
+        ],
+        upstream: () => ({
+          status: 200,
+          body: {
+            groups: [
+              {
+                displayName: "Gemini Models",
+                buckets: [
+                  {
+                    bucketId: "gemini-weekly",
+                    displayName: "Weekly Limit Remaining",
+                    window: "weekly",
+                    remainingFraction: 0.25,
+                    resetTime: "2099-01-08T00:00:00Z",
+                  },
+                  {
+                    bucketId: "gemini-5h",
+                    displayName: "Five Hour Limit Remaining",
+                    window: "5h",
+                    remainingFraction: 0.875,
+                    resetTime: "2099-01-01T05:00:00Z",
+                  },
+                ],
+              },
+              {
+                displayName: "Claude and GPT models",
+                buckets: [
+                  {
+                    bucketId: "3p-weekly",
+                    displayName: "Weekly Limit Remaining",
+                    window: "weekly",
+                    remainingFraction: 0,
+                    resetTime: "2099-01-07T00:00:00Z",
+                  },
+                  {
+                    bucketId: "3p-5h",
+                    displayName: "Five Hour Limit Remaining",
+                    window: "5h",
+                    remainingFraction: 1,
+                    disabled: true,
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      });
+      const {
+        accounts: [account],
+      } = yield* (yield* test.api).readAccounts(config);
+      expect(account).toMatchObject({
+        driver: "antigravity",
+        email: "a@example.com",
+        plan: "Antigravity",
+      });
+      expect(account?.usageLimits.windows.map((window) => [window.id, window.usedPercent])).toEqual(
+        [
+          ["gemini-5h", 12.5],
+          ["gemini-weekly", 75],
+          ["3p-weekly", 100],
+        ],
+      );
+      const call = test.requests.find((request) => request.body?.url)?.body;
+      expect(call?.method).toBe("POST");
+      expect(call?.url).toBe(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+      );
+      expect(call?.data).toBe(encodeJson({ project: "aicode-consumers" }));
+      expect(call?.header).toMatchObject({
+        Authorization: "Bearer $TOKEN$",
+        "Content-Type": "application/json",
+        "User-Agent": expect.stringMatching(/^antigravity\/hub\//),
+      });
+    }),
+  );
+
   it.effect("names the providers of enabled accounts it cannot read", () =>
     Effect.gen(function* () {
       const test = fixture({
         accounts: [
           { id: "kimi.json", auth_index: "k", provider: "kimi-ai" },
-          { id: "gemini.json", auth_index: "g", provider: "antigravity" },
+          { id: "gemini.json", auth_index: "g", provider: "gemini-cli" },
           { id: "other.json", auth_index: "o", provider: "kimi-ai" },
           { id: "off.json", auth_index: "x", provider: "qwen", disabled: true },
         ],
@@ -369,7 +456,7 @@ describe("CLIProxyAPI built-in management API", () => {
       const api = yield* test.api;
       expect(yield* api.readAccounts(config)).toEqual({
         accounts: [],
-        unreadProviders: ["antigravity", "kimi-ai"],
+        unreadProviders: ["gemini-cli", "kimi-ai"],
       });
       expect(test.requests.every((request) => request.path.endsWith("/auth-files"))).toBe(true);
     }),
