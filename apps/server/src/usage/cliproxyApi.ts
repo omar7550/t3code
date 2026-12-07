@@ -21,6 +21,7 @@ import {
   HttpClientResponse,
 } from "effect/http";
 
+import { sortUsageWindows } from "@t3tools/shared/usageLimits";
 import { codexPlanLabel } from "../provider/CodexProvider.ts";
 import { codexRateLimitsToLimits } from "../provider/codexUsageLimits.ts";
 import { claudeUsageResponseToLimits } from "../provider/claudeUsageLimits.ts";
@@ -41,6 +42,7 @@ const AuthFile = Schema.Struct({
   auth_index: Schema.String,
   provider: Schema.String,
   email: Schema.optional(Schema.String),
+  project_id: Schema.optional(Schema.String),
   disabled: Schema.optional(Schema.Boolean),
   id_token: Schema.optional(
     Schema.Struct({
@@ -189,6 +191,77 @@ function grokUsageResponseToLimits(response: typeof GrokUsageResponse.Type, chec
 }
 
 const decodeGrokUsage = Schema.decodeUnknownEffect(Schema.fromJsonString(GrokUsageResponse));
+const ANTIGRAVITY_SUMMARY_URL =
+  "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
+const ANTIGRAVITY_USER_AGENT =
+  "antigravity/hub/2.24.0 (aidev_client; os_type=linux; arch=x64; cl=963137146)";
+const AntigravityQuotaBucket = Schema.Struct({
+  bucketId: Schema.String,
+  displayName: Schema.optional(Schema.String),
+  window: Schema.optional(Schema.String),
+  remainingFraction: Schema.optional(Schema.Number),
+  resetTime: Schema.optional(Schema.String),
+  disabled: Schema.optional(Schema.Boolean),
+});
+const AntigravityQuotaSummary = Schema.Struct({
+  groups: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        displayName: Schema.optional(Schema.String),
+        buckets: Schema.optional(Schema.Array(AntigravityQuotaBucket)),
+      }),
+    ),
+  ),
+  buckets: Schema.optional(Schema.Array(AntigravityQuotaBucket)),
+});
+const decodeAntigravitySummary = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(AntigravityQuotaSummary),
+);
+const ANTIGRAVITY_WINDOWS: Record<
+  string,
+  { kind: ServerProviderUsageWindow["kind"]; label: string; mins: number }
+> = {
+  "5h": { kind: "session", label: "5-hour", mins: 5 * 60 },
+  weekly: { kind: "weekly", label: "Weekly", mins: 7 * 24 * 60 },
+};
+
+function antigravitySummaryToLimits(
+  summary: typeof AntigravityQuotaSummary.Type,
+  checkedAt: string,
+) {
+  const groups = summary.groups?.some((group) => group.buckets?.length)
+    ? summary.groups
+    : [{ displayName: undefined, buckets: summary.buckets }];
+  const windows: ServerProviderUsageWindow[] = [];
+  for (const group of groups ?? []) {
+    for (const bucket of group.buckets ?? []) {
+      if (bucket.disabled) continue;
+      const fraction = bucket.remainingFraction;
+      if (fraction === undefined || !Number.isFinite(fraction)) continue;
+      const window = ANTIGRAVITY_WINDOWS[bucket.window ?? ""];
+      const reset = DateTime.make(bucket.resetTime ?? "");
+      const resetsAt =
+        Option.isSome(reset) && DateTime.toEpochMillis(reset.value) > 0
+          ? DateTime.formatIso(reset.value)
+          : undefined;
+      windows.push({
+        id: bucket.bucketId,
+        kind: window?.kind ?? "other",
+        label: `${group.displayName?.trim() || "Antigravity"} · ${window?.label ?? (bucket.displayName?.trim() || "Quota")}`,
+        usedPercent: clampPercent((1 - fraction) * 100),
+        ...(resetsAt ? { resetsAt } : {}),
+        ...(window ? { windowDurationMins: window.mins } : {}),
+      });
+    }
+  }
+  return windows.length > 0
+    ? { checkedAt, windows: sortUsageWindows(ProviderDriverKind.make("antigravity"), windows) }
+    : makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "probeFailed",
+        message: "Antigravity did not return usable quota information.",
+      });
+}
 const isUsageLimitSourceError = Schema.is(UsageLimitSourceError);
 
 // Extra CAs can fix untrusted chains; expiry/hostname failures report codes only.
@@ -423,6 +496,28 @@ const HUB_PROVIDERS = new Map<string, HubProvider>([
         return {
           ...listedIdentity(account),
           usageLimits: grokUsageResponseToLimits(usage, checkedAt),
+        };
+      }),
+    },
+  ],
+  [
+    "antigravity",
+    {
+      driver: ProviderDriverKind.make("antigravity"),
+      header: () => ({
+        Authorization: "Bearer $TOKEN$",
+        "Content-Type": "application/json",
+        "User-Agent": ANTIGRAVITY_USER_AGENT,
+      }),
+      read: Effect.fnUntraced(function* ({ account, call, checkedAt }) {
+        const project = account.project_id?.trim();
+        const summary = yield* decodeAntigravitySummary(
+          yield* call(ANTIGRAVITY_SUMMARY_URL, project ? { project } : {}),
+        );
+        return {
+          ...listedIdentity(account),
+          plan: "Antigravity",
+          usageLimits: antigravitySummaryToLimits(summary, checkedAt),
         };
       }),
     },
