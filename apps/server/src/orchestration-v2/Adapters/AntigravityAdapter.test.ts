@@ -528,7 +528,9 @@ const openRunningCommand = Effect.fn("openRunningCommand")(function* (
     readonly initialToolCalls?: ReadonlyArray<EffectAcpSchema.SessionUpdate>;
     readonly skipInitialReply?: boolean;
     readonly skipInitialUsage?: boolean;
-    readonly hasPendingReply?: () => Effect.Effect<boolean>;
+    readonly hasPendingReply?: (options?: {
+      readonly includePendingUserInput?: boolean;
+    }) => Effect.Effect<boolean>;
     readonly onFollowUpPrompt?: (input: {
       readonly attempt: number;
       readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
@@ -555,7 +557,12 @@ const openRunningCommand = Effect.fn("openRunningCommand")(function* (
     ...(options.profileDirectory ? { profileDirectory: options.profileDirectory } : {}),
     ...(options.agentVersion ? { agentVersion: options.agentVersion } : {}),
     ...(options.hasPendingReply
-      ? { flavorOverrides: { hasPendingReply: () => options.hasPendingReply!() } }
+      ? {
+          flavorOverrides: {
+            hasPendingReply: (_sessionId, pendingOptions) =>
+              options.hasPendingReply!(pendingOptions),
+          },
+        }
       : {}),
     runtime: {
       onPrompt: Effect.fn("runningCmd.onPrompt")(function* (payload, promptOptions, ctrl) {
@@ -2192,7 +2199,11 @@ describe("AntigravityAdapter work after the prompt ends", () => {
   );
 
   describe("deferred mid-turn prompt steers", () => {
-    const openSteerHarness = (hasPendingReply?: () => Effect.Effect<boolean>) =>
+    const openSteerHarness = (
+      hasPendingReply?: (options?: {
+        readonly includePendingUserInput?: boolean;
+      }) => Effect.Effect<boolean>,
+    ) =>
       openRunningCommand(
         {},
         {
@@ -2552,7 +2563,7 @@ describe("AntigravityAdapter work after the prompt ends", () => {
           yield* agy.send(AGY_USAGE);
           yield* agy.harness.awaitEventOf(
             "turn_item.updated",
-            (e) => e.turnItem.type === "assistant_message",
+            (event) => event.turnItem.type === "assistant_message",
           );
 
           // First steer finalizes the prior reply in place without deferring.
@@ -2566,6 +2577,43 @@ describe("AntigravityAdapter work after the prompt ends", () => {
           yield* agy.releaseSteer;
           yield* turn.awaitTerminal();
           assert.deepEqual(steerEvents(agy.harness.events()), []);
+        }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "leaves an unanswered steer pending for requeue when the open-reply quiet limit expires",
+      () =>
+        Effect.gen(function* () {
+          const observedIncludeUserInput: Array<boolean> = [];
+          const agy = yield* openSteerHarness((pendingOptions) =>
+            Effect.sync(() => {
+              const include = pendingOptions?.includePendingUserInput === true;
+              observedIncludeUserInput.push(include);
+              return include;
+            }),
+          );
+          const steerId = MessageId.make("message-antigravity-dropped-steer");
+
+          const turn = yield* agy.thread.startTurn("prompt 1");
+          yield* agy.send(u.thought("Working on prompt 1."));
+          yield* agy.harness.awaitEventOf(
+            "turn_item.updated",
+            (event) => event.turnItem.type === "reasoning",
+          );
+
+          yield* turn.steer("Did you see this follow-up?", { messageId: steerId });
+          // Prior reply finishes and the prompt settles before agy ever replies to the steer.
+          yield* agy.send(u.msg("Reply to prompt 1."));
+          yield* agy.send(AGY_USAGE);
+          yield* agy.releaseSteer;
+
+          yield* Queue.take(agy.promptSettledWithBackgroundWork);
+          yield* TestClock.adjust("2 minutes");
+          const terminal = yield* turn.awaitTerminal();
+          assert.equal(terminal.status, "completed");
+          assert.isAtLeast(observedIncludeUserInput.filter(Boolean).length, 2);
+          // Steer stays pending (never falsely marked completed) so Orchestrator requeues it.
+          assert.deepEqual(steerEvents(agy.harness.events()), [[steerId, "pending", false]]);
         }).pipe(Effect.provide(layerSession)),
     );
   });
