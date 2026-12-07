@@ -2502,7 +2502,6 @@ describe("AntigravityAdapter work after the prompt ends", () => {
         );
       }).pipe(Effect.provide(layerSession)),
     );
-
     // regression: #51206 agy left the steer's session/prompt open after its final reply
     it.effect("completes a steered turn whose steer prompt stays open", () =>
       Effect.gen(function* () {
@@ -2538,6 +2537,36 @@ describe("AntigravityAdapter work after the prompt ends", () => {
           [steerId, "completed", false],
         ]);
       }).pipe(Effect.provide(layerSession)),
+    );
+
+    it.effect(
+      "does not defer a steer sent after usage_update when the prior reply is already finalized",
+      () =>
+        Effect.gen(function* () {
+          const agy = yield* openSteerHarness();
+          const steer1 = MessageId.make("message-antigravity-after-usage-1");
+          const steer2 = MessageId.make("message-antigravity-after-usage-2");
+
+          const turn = yield* agy.thread.startTurn("prompt 1");
+          yield* agy.send(u.msg("Completed reply before steer."));
+          yield* agy.send(AGY_USAGE);
+          yield* agy.harness.awaitEventOf(
+            "turn_item.updated",
+            (e) => e.turnItem.type === "assistant_message",
+          );
+
+          // First steer finalizes the prior reply in place without deferring.
+          yield* turn.steer("First follow-up after usage_update", { messageId: steer1 });
+          // Second steer while replyOpen is still false and prior reply already has finalAnswer=true
+          // must also not be deferred.
+          yield* turn.steer("Second follow-up before next reply starts", { messageId: steer2 });
+
+          yield* agy.send(u.msg("Answered both follow-ups."));
+          yield* agy.send(AGY_USAGE);
+          yield* agy.releaseSteer;
+          yield* turn.awaitTerminal();
+          assert.deepEqual(steerEvents(agy.harness.events()), []);
+        }).pipe(Effect.provide(layerSession)),
     );
   });
 
