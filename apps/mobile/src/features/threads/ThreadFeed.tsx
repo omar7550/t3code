@@ -5356,6 +5356,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
             contentInsetEndAdjustment={props.contentInsetEndAdjustment}
             keyboardOffset={props.keyboardOffset}
             {...(usesNativeAutomaticInsets ? { contentInset: { top: anchorTopInset } } : {})}
+            obscuredStartInset={anchorTopInset}
             freeze={props.freeze}
             // A send with the keyboard open scrolls to the end once the keyboard has closed; following
             // the new row while it closes jumps the feed against the keyboard.
