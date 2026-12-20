@@ -114,6 +114,42 @@ describe("derivePendingBackgroundWork", () => {
     expect(tasks).toEqual([{ taskId: "cmd-1", description: "npm test", kind: "command" }]);
   });
 
+  it("marks unlisted running command turn items awaited when holdUnlistedCommands is true without overriding explicit releases", () => {
+    const tasks = derivePendingBackgroundWork({
+      latestRun: { id: "run-1" as never, ordinal: 1, status: "completed" },
+      providerThreads: [
+        {
+          id: "pt-1" as never,
+          pendingBackgroundTasks: [{ taskId: "dev-server", kind: "command", description: "vite" }],
+        },
+      ],
+      turnItems: [
+        {
+          id: "item-1" as never,
+          type: "command_execution",
+          status: "running",
+          title: "ado-ci-wait",
+          nativeItemRef: { nativeId: "cmd-1" },
+          input: "ado-ci-wait",
+        },
+        {
+          id: "item-2" as never,
+          type: "command_execution",
+          status: "running",
+          title: "vite",
+          nativeItemRef: { nativeId: "dev-server" },
+          input: "vite",
+        },
+      ],
+      holdUnlistedCommands: true,
+    });
+    expect(tasks).toEqual([
+      { taskId: "dev-server", kind: "command", description: "vite" },
+      { taskId: "cmd-1", description: "ado-ci-wait", kind: "command", awaited: true },
+    ]);
+    expect(backgroundWorkHoldsCompletion(tasks)).toBe(true);
+  });
+
   it("excludes rolled_back items when the latest run is waiting", () => {
     const tasks = derivePendingBackgroundWork({
       latestRun: { id: "run-2" as never, ordinal: 2, status: "waiting" },

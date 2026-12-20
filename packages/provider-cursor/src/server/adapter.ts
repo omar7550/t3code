@@ -9,6 +9,7 @@ import type {
   ToolCall,
 } from "@cursor/sdk";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
+import { BACKGROUND_COMMANDS_HOLD_ENV } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivity";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -1123,6 +1124,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const adapterOptions = options;
   const apiKey = adapterOptions.environment.CURSOR_API_KEY?.trim() || undefined;
+  const backgroundCommandsHold = adapterOptions.environment[BACKGROUND_COMMANDS_HOLD_ENV] === "1";
 
   return ProviderAdapter.ProviderAdapter.of({
     instanceId: adapterOptions.instanceId,
@@ -1284,7 +1286,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
               pid: shell.pid,
               command: shell.command,
               stop: shell.stop,
-              awaited: false,
+              awaited: backgroundCommandsHold,
               needsUserAction: false,
             });
             return yield* publishBackgroundShells(providerThreadId);
