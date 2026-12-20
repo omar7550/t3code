@@ -2,6 +2,7 @@ import * as DateTime from "effect/DateTime";
 import { type M, mSource, msg, plural, part } from "gt-react";
 import {
   selectRetainedTurnFoldAssistantIds,
+  selectSupersededTurnFoldAssistantIds,
   selectSupersededTurnFoldUpdateIds,
   turnItemFoldReplyEntry,
   type TurnFoldReplyEntry,
@@ -1214,6 +1215,9 @@ function timelineEntryToTurnFoldReplyEntry(entry: TimelineEntry): TurnFoldReplyE
   if (entry.kind === "work") {
     if (entry.entry.questionAnswer !== undefined) return { kind: "question-answer" };
     if (entry.entry.itemType === "reasoning") return { kind: "reasoning" };
+    if (entry.entry.itemType === "notification") {
+      return turnItemFoldReplyEntry({ type: "notification" });
+    }
     return turnItemFoldReplyEntry(entry.entry.projectedItem?.item);
   }
   return turnItemFoldReplyEntry(entry.kind === "event" ? entry.projectedItem.item : undefined);
@@ -1359,16 +1363,19 @@ function turnGroupIsStreaming(group: TurnGroup): boolean {
 }
 
 /**
- * Replies the shared fold rules keep visible in settled turns, with `answerIds`
+ * Replies the shared fold rules keep visible or supersede in settled turns, with `answerIds`
  * that no newer update replaced. Pass the entries before tool visibility
  * filtering: hidden tools still count as work.
  */
-function deriveFoldRetainedAssistantEntryIds(
+function deriveFoldAssistantVisibility(
   timelineEntries: ReadonlyArray<TimelineEntry>,
   separateWakeRunIds?: ReadonlySet<RunId>,
   answerIds?: ReadonlySet<string>,
   foldBackgroundUpdates = false,
-): ReadonlySet<string> {
+): {
+  readonly retained: ReadonlySet<string>;
+  readonly superseded: ReadonlySet<string>;
+} {
   // Cards and events that never fold are still work in the response they sit in.
   const { groupsByRunId } = groupTimelineEntriesByTurn(
     // The mobile feed drops delegate calls too, so both clients count the same work.
@@ -1380,6 +1387,7 @@ function deriveFoldRetainedAssistantEntryIds(
     foldBackgroundUpdates,
   );
   const retained = new Set(answerIds);
+  const superseded = new Set<string>();
   for (const group of groupsByRunId.values()) {
     if (turnGroupIsStreaming(group)) continue;
     const steerIndexes = new Set(group.steerSegments.map((segment) => segment.startIndex));
@@ -1396,15 +1404,19 @@ function deriveFoldRetainedAssistantEntryIds(
       const reply = entry === undefined ? null : timelineEntryToTurnFoldReplyEntry(entry);
       if (reply !== null) replies.push(reply);
     }
-    const superseded = foldBackgroundUpdates
+    const supersededUpdates = foldBackgroundUpdates
       ? selectSupersededTurnFoldUpdateIds(replies)
       : undefined;
-    for (const id of superseded ?? []) retained.delete(id);
-    for (const id of selectRetainedTurnFoldAssistantIds(replies, undefined, superseded)) {
+    for (const id of supersededUpdates ?? []) retained.delete(id);
+    for (const id of selectRetainedTurnFoldAssistantIds(replies, undefined, supersededUpdates)) {
       retained.add(id);
     }
+    for (const id of selectSupersededTurnFoldAssistantIds(replies)) {
+      superseded.add(id);
+      retained.delete(id);
+    }
   }
-  return retained;
+  return { retained, superseded };
 }
 
 function deriveStandaloneTrailingWorkEntryIds(input: {
@@ -1927,15 +1939,16 @@ function timelineRowEntries(
     const terminalIds = deriveTerminalAssistantMessageIds(entries);
     const steerAnswerIds = deriveInFlightSteerAnswerIds(entries);
     const retainedReplyIds = retainedAssistantReplyEntryIds(entries);
-    const foldRetainedIds = deriveFoldRetainedAssistantEntryIds(entries);
+    const { retained: foldRetainedIds, superseded: foldSupersededIds } =
+      deriveFoldAssistantVisibility(entries);
     shown = entries.filter((entry, index) => {
       if (entry.kind !== "message") {
         return workShownAsFinalAnswerOnly(entry, input.pendingApprovalRequestIds);
       }
       const { message } = entry;
+      if (message.role !== "assistant" || message.id === input.revealedMessageId) return true;
+      if (foldSupersededIds.has(entry.id)) return false;
       return (
-        message.role !== "assistant" ||
-        message.id === input.revealedMessageId ||
         steerAnswerIds.has(message.id) ||
         retainedReplyIds.has(entry.id) ||
         ((terminalIds.has(message.id) || foldRetainedIds.has(entry.id)) &&
@@ -1977,6 +1990,12 @@ function deriveTimelineTurnFolds(
     unsettledRunId,
     isWorking: input.isWorking,
   });
+  const foldVisibility = deriveFoldAssistantVisibility(
+    input.timelineEntries,
+    separateSubagentWakeRunIds(input.latestRun ?? null, activeVisualResponseRunIds),
+    retainedAssistantReplyEntryIds(timelineEntries),
+    input.foldBackgroundUpdates,
+  );
   return deriveTurnFolds({
     timelineEntries,
     terminalAssistantMessageIds: deriveTerminalAssistantMessageIds(timelineEntries),
@@ -1984,12 +2003,7 @@ function deriveTimelineTurnFolds(
     unfoldedRunIds: activeVisualResponseRunIds,
     runlessWorkActive: input.isWorking && input.runlessWorkActive === true,
     liveSubagentEntryIds: liveSubagentCardEntryIds(timelineEntries),
-    retainedAssistantReplyEntryIds: deriveFoldRetainedAssistantEntryIds(
-      input.timelineEntries,
-      separateSubagentWakeRunIds(input.latestRun ?? null, activeVisualResponseRunIds),
-      retainedAssistantReplyEntryIds(timelineEntries),
-      input.foldBackgroundUpdates,
-    ),
+    retainedAssistantReplyEntryIds: foldVisibility.retained,
     foldBackgroundUpdates: input.foldBackgroundUpdates === true,
     resolve: m,
   });
@@ -2099,8 +2113,17 @@ export function deriveMessagesTimelineRows(
           separateWakeRunIds,
           input.foldBackgroundUpdates,
         );
-  const foldsByAnchorEntryId =
+  const foldVisibility =
     turnGroups === null
+      ? null
+      : deriveFoldAssistantVisibility(
+          input.timelineEntries,
+          separateWakeRunIds,
+          retainedAssistantReplyIds,
+          input.foldBackgroundUpdates,
+        );
+  const foldsByAnchorEntryId =
+    turnGroups === null || foldVisibility === null
       ? new Map<string, TurnFold>()
       : deriveTurnFolds({
           timelineEntries: timelineEntries,
@@ -2111,12 +2134,7 @@ export function deriveMessagesTimelineRows(
           unfoldedRunIds: activeVisualResponseRunIds,
           runlessWorkActive,
           liveSubagentEntryIds,
-          retainedAssistantReplyEntryIds: deriveFoldRetainedAssistantEntryIds(
-            input.timelineEntries,
-            separateWakeRunIds,
-            retainedAssistantReplyIds,
-            input.foldBackgroundUpdates,
-          ),
+          retainedAssistantReplyEntryIds: foldVisibility.retained,
           foldBackgroundUpdates: input.foldBackgroundUpdates === true,
           resolve,
         });
