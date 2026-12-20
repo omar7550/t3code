@@ -36,6 +36,7 @@ import { classifyCodexManagedError } from "../../provider/CodexManagedErrors.ts"
 import {
   buildCodexInitializeParams,
   codexAppServerEnvironment,
+  codexCustomEndpoint,
   codexDefaultReasoningEffortOverride,
   makeCodexPluginSkillsReady,
   resolveCodexAppServerArgs,
@@ -2890,6 +2891,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 },
               }),
             );
+        // Custom endpoints (e.g. CLIProxyAPI pools) do not spend ~/.codex/auth.json's quota.
+        const usesCustomEndpoint = yield* Ref.make(false);
         // Read per thread: a workspace's project config can add its own servers.
         const readMcpServerNames = (cwd: string | null | undefined) =>
           ensureInitialized.pipe(
@@ -2898,6 +2901,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 ...(cwd == null ? {} : { cwd }),
                 includeLayers: false,
               }),
+            ),
+            Effect.tap((response) =>
+              codexCustomEndpoint(response.config) !== undefined
+                ? Ref.set(usesCustomEndpoint, true)
+                : Effect.void,
             ),
             Effect.map((response) => codexMcpServerNames(response.config)),
             Effect.catch(() =>
@@ -6456,6 +6464,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
         yield* client.handleServerNotification("account/rateLimits/updated", (payload) =>
           Effect.gen(function* () {
+            if (yield* Ref.get(usesCustomEndpoint)) return;
             const previous = yield* Ref.getAndUpdate(rateLimitSnapshot, (previous) =>
               mergeCodexRateLimits(previous, payload.rateLimits),
             );
@@ -6488,6 +6497,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
 
         // A run's first request can 429 before Codex pushes a codex snapshot.
         const readUsageLimitReset = Effect.gen(function* () {
+          if (yield* Ref.get(usesCustomEndpoint)) return;
           const sent = yield* Ref.get(rateLimitSnapshot);
           const response = yield* client
             .request("account/rateLimits/read", null)
@@ -8245,13 +8255,22 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           event: CodexRootTerminalEvent,
         ) {
           let awaitsReset = false;
-          if (event.status === "failed" && context.latestProviderFailure?.needsQuotaCheck) {
+          const customEndpoint = yield* Ref.get(usesCustomEndpoint);
+          if (
+            !customEndpoint &&
+            event.status === "failed" &&
+            context.latestProviderFailure?.needsQuotaCheck
+          ) {
             const limit = activeCodexUsageLimit(
               yield* Ref.get(rateLimitSnapshot),
               yield* DateTime.now,
             );
             awaitsReset = limit?.resetAt == null;
-          } else if (event.status === "failed" && event.failure.class === "usage_limit") {
+          } else if (
+            !customEndpoint &&
+            event.status === "failed" &&
+            event.failure.class === "usage_limit"
+          ) {
             // The account read only reports the ordinary allowance, never a sharing cap's reset.
             awaitsReset =
               event.failure.resetAt == null &&
