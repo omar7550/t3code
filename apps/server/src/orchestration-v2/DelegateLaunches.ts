@@ -1,7 +1,10 @@
 import type { RunAttemptId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import type {
+  ServerProviderUsageWindow,
+  UsageLimitSourceSnapshot,
+} from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import {
@@ -10,7 +13,12 @@ import {
   usageReports,
   workspaceUsage,
 } from "@t3tools/provider-core/server/usageLimits";
-import { exhaustedUsageWindow, windowLimitsModel } from "@t3tools/shared/usageLimits";
+import {
+  exhaustedUsageWindow,
+  hubRoutes,
+  instanceHubs,
+  windowLimitsModel,
+} from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -23,6 +31,7 @@ import * as Stream from "effect/Stream";
 import type * as Scope from "effect/Scope";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import type { EffectOutboxError } from "./EffectOutbox.ts";
 
 // A provider accepts a turn before it sends the first retry. Count recent launches
@@ -266,6 +275,48 @@ function reconcileQuota(
   return next;
 }
 
+function reconcileHubQuota(
+  hold: QuotaHold,
+  hubs: readonly UsageLimitSourceSnapshot[],
+  driver: ServerProvider["driver"],
+  model: string | null,
+  now: number,
+): QuotaHold | undefined {
+  if (!hubs.length) return hold;
+  const modelSlug = typeof hold.model === "string" ? hold.model : model;
+  const routes = hubRoutes(hubs, driver, modelSlug);
+  const routed = hubs.flatMap((source) => source.accounts).filter(routes);
+  if (!routed.length) return hold;
+  let confirmedAt = hold.at;
+  let hasRoom = false;
+  for (const account of routed) {
+    const { usageLimits } = account;
+    if (usageLimits.unavailable || !usageLimits.windows.length) continue;
+    const checked = Date.parse(usageLimits.checkedAt);
+    if (!Number.isFinite(checked)) continue;
+    if (hold.candidateUntil === undefined && checked <= hold.at) continue;
+    const spent = usageLimits.windows.some((window) => {
+      if (window.usedPercent < 100 || !windowLimitsModel(window, modelSlug)) return false;
+      const reset = Date.parse(window.resetsAt ?? "");
+      return !Number.isFinite(reset) || reset > now;
+    });
+    if (!spent) {
+      hasRoom = true;
+      break;
+    }
+    confirmedAt = Math.max(confirmedAt, checked);
+  }
+  if (hasRoom) return undefined;
+  const poolReset = UsageLimitSources.hubPoolResetAt(hubs, driver, modelSlug, now);
+  if (poolReset !== null) {
+    const reset = Date.parse(poolReset);
+    if (Number.isFinite(reset) && reset > now && (hold.reset === 0 || reset < hold.reset)) {
+      return { ...hold, at: confirmedAt, reset };
+    }
+  }
+  return hold;
+}
+
 interface Account {
   login?: { auth: ServerProvider["auth"]; at: number };
   quota?: QuotaHold;
@@ -392,6 +443,9 @@ const make = Effect.gen(function* () {
   const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const providers = Option.getOrUndefined(
     yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry),
+  );
+  const usageSources = Option.getOrUndefined(
+    yield* Effect.serviceOption(UsageLimitSources.UsageLimitSources),
   );
   const accounts = new Map<string, Account>();
   const knownAccounts = new WeakMap<ProviderInstance, string>();
@@ -607,6 +661,42 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const reconcileHubs = Effect.fn("DelegateLaunches.reconcileHubs")(function* (
+    snapshots: readonly ServerProvider[],
+    hubSnapshots: readonly UsageLimitSourceSnapshot[],
+    now: number,
+  ) {
+    if (!accounts.size || !hubSnapshots.length) return;
+    for (const provider of snapshots) {
+      const hubs = instanceHubs(provider, hubSnapshots);
+      if (!hubs.length) continue;
+      const { key } = yield* accountKey(provider.instanceId, provider);
+      const account = accounts.get(key);
+      if (!account) continue;
+      for (const [modelKey, hold] of account.modelResets) {
+        const modelSlug = typeof hold.model === "string" ? hold.model : modelKey;
+        const next = reconcileHubQuota(hold, hubs, provider.driver, modelSlug, now);
+        if (!next) {
+          account.modelResets.delete(modelKey);
+          if (account.pending.size) limit(account, now);
+        } else if (next !== hold) {
+          account.modelResets.set(modelKey, next);
+        }
+      }
+      const hold = account.quota;
+      if (!hold) continue;
+      const next = reconcileHubQuota(hold, hubs, provider.driver, null, now);
+      if (next === hold) continue;
+      if (next) {
+        account.quota = next;
+        if (next.reset && account.pressure.phase !== "recovering") limit(account, now);
+      } else {
+        delete account.quota;
+        account.pressure = transition(account.pressure, now, { type: "quota-opened" });
+      }
+    }
+  });
+
   // A credit redemption or new sign-in can release a quota hold early. The
   // provider's retry delay remains independent of its quota window.
   if (providers)
@@ -634,6 +724,24 @@ const make = Effect.gen(function* () {
               account.pressure = transition(account.pressure, now, { type: "quota-opened" });
             }
           }
+          if (usageSources) {
+            yield* reconcileHubs(snapshots, yield* usageSources.current, now);
+          }
+          yield* signal;
+        }),
+      ),
+      Effect.forkScoped,
+    );
+
+  // Proxied account pools (e.g. CLIProxyAPI) report per-account usage through UsageLimitSources
+  // while the native provider snapshot stays unsupported; reconcile holds as the pool refreshes.
+  if (usageSources && providers)
+    yield* usageSources.streamChanges.pipe(
+      Stream.runForEach((hubSnapshots) =>
+        Effect.gen(function* () {
+          if (!accounts.size || !hubSnapshots.length) return;
+          const now = yield* Clock.currentTimeMillis;
+          yield* reconcileHubs(yield* providers.getProviders, hubSnapshots, now);
           yield* signal;
         }),
       ),
@@ -925,16 +1033,35 @@ const make = Effect.gen(function* () {
         at,
         reset: restoring ? 0 : reset,
       };
+      const hubSnapshots = usageSources ? yield* usageSources.current : [];
+      const providerHubs =
+        source.provider && hubSnapshots.length > 0
+          ? instanceHubs(source.provider, hubSnapshots)
+          : [];
       if (modelCooldown?.resetAt) {
         const { model, resetAt, windowId } = modelCooldown;
         const end = Date.parse(resetAt);
         const id = windowId ?? model;
-        if (end > Math.max(now, account.modelResets.get(id)?.reset ?? 0))
-          account.modelResets.set(id, { model: windowId ? { id } : model, reset: end, at, auth });
+        if (end > Math.max(now, account.modelResets.get(id)?.reset ?? 0)) {
+          const candidate: QuotaHold = {
+            model: windowId ? { id } : model,
+            reset: end,
+            at,
+            auth,
+          };
+          const reconciled =
+            source.provider && providerHubs.length > 0
+              ? reconcileHubQuota(candidate, providerHubs, source.provider.driver, model, now)
+              : candidate;
+          if (reconciled) account.modelResets.set(id, reconciled);
+        }
       }
       if (current) reconcileModels(account, current, now, at);
       if (!checkQuota) return yield* signal;
-      const quota = current ? reconcileQuota(hold, current, now) : hold;
+      let quota = current ? reconcileQuota(hold, current, now) : hold;
+      if (quota && source.provider && providerHubs.length > 0) {
+        quota = reconcileHubQuota(quota, providerHubs, source.provider.driver, null, now);
+      }
       if (quota) {
         const previous = account.quota;
         if (!previous || quota.reset > previous.reset) account.quota = quota;
