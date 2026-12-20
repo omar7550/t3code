@@ -54,7 +54,7 @@ import {
 } from "@t3tools/shared/model";
 import { BACKGROUND_COMMANDS_HOLD_ENV } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { looksLikeInterimNarration } from "@t3tools/shared/orchestrationV2Timeline";
-import { isSubstantiveReply } from "@t3tools/shared/turnFoldReplies";
+import { isSubstantiveReply, isSupersededAssistantReply } from "@t3tools/shared/turnFoldReplies";
 import { type SelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import {
@@ -4790,10 +4790,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         });
 
         // A reply the agent continues past without a tool call (e.g. after a Stop hook) is
-        // still an answer, except short pre-reasoning narration superseded by a full final reply.
+        // still an answer, except short pre-reasoning narration or a draft restated by a later reply.
         const markClosingAssistantSegments = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
-          const lastTextLength = context.closingAssistantSegments.at(-1)?.text.trim().length ?? 0;
-          for (const segment of context.closingAssistantSegments.slice(0, -1)) {
+          const closing = context.closingAssistantSegments;
+          const lastTextLength = closing.at(-1)?.text.trim().length ?? 0;
+          for (let index = 0; index < closing.length - 1; index += 1) {
+            const segment = closing[index]!;
             if (segment.finalAnswer === true) continue;
             const trimmed = segment.text.trim();
             if (trimmed.length === 0) continue;
@@ -4801,6 +4803,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               trimmed.length < 180 &&
               lastTextLength > trimmed.length * 2 &&
               looksLikeInterimNarration(trimmed)
+            ) {
+              continue;
+            }
+            if (
+              closing
+                .slice(index + 1)
+                .some((later) => isSupersededAssistantReply(trimmed, later.text))
             ) {
               continue;
             }
