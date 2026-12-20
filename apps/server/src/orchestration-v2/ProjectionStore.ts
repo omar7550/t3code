@@ -110,10 +110,14 @@ import {
   withPreviousProviderTurnUsage,
 } from "@t3tools/shared/orchestrationV2Timeline";
 import {
+  BACKGROUND_COMMANDS_HOLD_ENV,
   deriveBlockedOnThreadWait,
   derivePendingBackgroundWork,
   deriveRunningSubagentCount,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+
+const isBackgroundCommandsHoldEnabled = (): boolean =>
+  process.env[BACKGROUND_COMMANDS_HOLD_ENV] === "1";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -2656,6 +2660,7 @@ export function threadShellFromProjection(
     activeProviderThreadId: projection.thread.activeProviderThreadId,
     runs,
     pullRequests: projection.thread.pullRequests,
+    holdUnlistedCommands: isBackgroundCommandsHoldEnabled(),
   });
   const runningSubagentCount = deriveRunningSubagentCount({
     latestRun,
@@ -14018,6 +14023,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     activeProviderThreadId: thread.activeProviderThreadId,
                     hasActiveRun: false,
                     pullRequests: thread.pullRequests,
+                    holdUnlistedCommands: isBackgroundCommandsHoldEnabled(),
                   }),
                 } satisfies ProjectionSettlementCandidate;
               }),
@@ -14276,6 +14282,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             activeProviderThreadId: thread.activeProviderThreadId,
             hasActiveRun: row.active_run_id !== null,
             pullRequests: thread.pullRequests,
+            holdUnlistedCommands: isBackgroundCommandsHoldEnabled(),
           }),
         ];
         const runningSubagentCount = deriveRunningSubagentCount({

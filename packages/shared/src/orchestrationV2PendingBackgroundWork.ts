@@ -38,6 +38,8 @@ const SETTLED_FOR_BACKGROUND_WAIT_RUN_STATUSES = new Set<OrchestrationV2Run["sta
 
 export type PendingBackgroundWorkTask = OrchestrationV2PendingBackgroundTask;
 
+export const BACKGROUND_COMMANDS_HOLD_ENV = "T3CODE_BACKGROUND_COMMANDS_HOLD";
+
 export function turnItemUpdateCanEndBackgroundWork(
   item: Pick<OrchestrationV2TurnItem, "type" | "status">,
 ): boolean {
@@ -277,6 +279,8 @@ export function derivePendingBackgroundWork(input: {
   /** Excludes rolled-back runs; optional only when the caller already filtered them, as SQL shell reads do. */
   readonly runs?: ReadonlyArray<PendingBackgroundWorkRun>;
   readonly pullRequests?: ReadonlyArray<PendingBackgroundWorkPullRequest> | undefined;
+  /** When true (local patch opt-in), running command turn items without a provider roster entry hold Waiting. */
+  readonly holdUnlistedCommands?: boolean | undefined;
 }): ReadonlyArray<PendingBackgroundWorkTask> {
   const hasActiveRun =
     input.hasActiveRun ??
@@ -354,7 +358,13 @@ export function derivePendingBackgroundWork(input: {
       continue;
     }
 
-    byTaskId.set(taskId, pendingTaskFromTurnItem(taskId, item));
+    const task = pendingTaskFromTurnItem(taskId, item);
+    byTaskId.set(
+      taskId,
+      input.holdUnlistedCommands === true && task.kind === "command"
+        ? { ...task, awaited: true }
+        : task,
+    );
     const childKey = item.type === "subagent" ? subagentChildKey(item) : null;
     if (childKey !== null && item.childThreadId == null) {
       remoteChildKeyByTaskId.set(taskId, childKey);

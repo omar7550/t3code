@@ -146,6 +146,7 @@ import {
 } from "@t3tools/shared/composerContextReferences";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import {
+  BACKGROUND_COMMANDS_HOLD_ENV,
   backgroundWorkHoldsCompletion,
   backgroundWorkNeedsUserAction,
   derivePendingBackgroundWork,
@@ -153,6 +154,9 @@ import {
   isPullRequestWatchTask,
   pendingBackgroundTurnItems,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+
+const isBackgroundCommandsHoldEnabled = (): boolean =>
+  process.env[BACKGROUND_COMMANDS_HOLD_ENV] === "1";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -5981,6 +5985,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
             activeProviderThreadId: projection.thread.activeProviderThreadId,
             runs: projection.runs,
+            holdUnlistedCommands: isBackgroundCommandsHoldEnabled(),
           }),
         );
       const blocker = blockingRequestExists

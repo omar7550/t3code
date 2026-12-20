@@ -80,6 +80,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import { t3OrchestrationSystemPrompt } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
+import { BACKGROUND_COMMANDS_HOLD_ENV } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import {
@@ -992,6 +993,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     let client = connection.client;
     const sessionScope = yield* Effect.scope;
     const platform = yield* HostProcess.Platform;
+    const hostEnv = Option.getOrUndefined(yield* Effect.serviceOption(HostProcess.Environment));
+    const backgroundCommandsHold = hostEnv?.[BACKGROUND_COMMANDS_HOLD_ENV] === "1";
     const directoryKey = (directory: string) => {
       const normalized =
         platform === "win32" ? directory.replaceAll("\\", "/").toLowerCase() : directory;
@@ -2536,7 +2539,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                     tool: { name: "shell", input: { command: info.command } },
                   }),
               command: info.command,
-              awaited: marked?.awaited === true || held?.awaited.has(info.id) === true,
+              awaited:
+                marked !== undefined
+                  ? marked.awaited === true
+                  : held?.awaited.has(info.id) === true || backgroundCommandsHold,
               ...(marked?.needsUserAction === true || held?.needsUserAction.has(info.id) === true
                 ? { needsUserAction: true }
                 : {}),

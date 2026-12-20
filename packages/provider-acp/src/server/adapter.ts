@@ -52,6 +52,7 @@ import {
   SLASH_COMMAND_PATTERN,
   trimMessageText,
 } from "@t3tools/shared/model";
+import { BACKGROUND_COMMANDS_HOLD_ENV } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { looksLikeInterimNarration } from "@t3tools/shared/orchestrationV2Timeline";
 import { isSubstantiveReply } from "@t3tools/shared/turnFoldReplies";
 import { type SelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
@@ -2787,6 +2788,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
   const hostPlatform = yield* HostProcess.Platform;
   const hostEnvironment = yield* HostProcess.Environment;
   const acpAnswersVisible = hostEnvironment[ACP_ANSWERS_VISIBLE_ENV] === "1";
+  const backgroundCommandsHold = hostEnvironment[BACKGROUND_COMMANDS_HOLD_ENV] === "1";
   // Absolute paths for the user's stdio servers; one not found is sent as typed.
   // Each server's own env (a PATH of its own, say) applies to finding its command.
   const resolveCommands = (session: McpProviderSession.McpProviderSessionConfig | undefined) =>
@@ -3648,6 +3650,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const detachedAwaitedToolIds = yield* Ref.make<ReadonlyMap<string, number>>(new Map());
         // Tool call ids already covered by a live silence-expiry watcher fiber.
         const watchedDetachedAwaitedIds = new Set<string>();
+        // Commands explicitly released via t3_background_wait waiting:false when hold-by-default is on.
+        const explicitlyReleasedDetachedIds = new Set<string>();
         // Ended detached awaited command ids not yet claimed by an offered continuation wake.
         const unassignedEndedDetachedAwaitedIds = yield* Ref.make<ReadonlySet<string>>(new Set());
         // Ended detached awaited command ids owned by the currently offered continuation wake.
@@ -3703,10 +3707,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           activeContext?: ActiveAcpTurn,
         ): Effect.fn.Return<ReadonlyArray<OrchestrationV2PendingBackgroundTask>> {
           const awaitedIds = yield* Ref.get(detachedAwaitedToolIds);
-          if (awaitedIds.size === 0) return [];
+          const includeReleased = backgroundCommandsHold && explicitlyReleasedDetachedIds.size > 0;
+          if (awaitedIds.size === 0 && !includeReleased) return [];
           const tasks: Array<OrchestrationV2PendingBackgroundTask> = [];
           const seen = new Set<string>();
-          const appendIfRunning = (toolCallId: string, tool: AcpToolCallState | undefined) => {
+          const appendIfRunning = (
+            toolCallId: string,
+            tool: AcpToolCallState | undefined,
+            awaited: boolean,
+          ) => {
             if (seen.has(toolCallId) || tool === undefined) return;
             const status = toolStatus(tool.status);
             if (status !== "pending" && status !== "running") return;
@@ -3716,19 +3725,30 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               taskId: toolCallId,
               kind: "command",
               ...(description === undefined ? {} : { description }),
-              awaited: true,
+              ...(awaited ? { awaited: true as const } : {}),
             });
           };
           if (activeContext !== undefined && activeContext.nativeThreadId === nativeThreadId) {
             for (const toolCallId of awaitedIds.keys()) {
-              appendIfRunning(toolCallId, activeContext.tools.get(toolCallId));
+              appendIfRunning(toolCallId, activeContext.tools.get(toolCallId), true);
             }
           }
           const detached = yield* Ref.get(detachedUnawaitedTools);
           for (const toolCallId of awaitedIds.keys()) {
             const owner = detached.get(toolCallId);
             if (owner === undefined || owner.nativeThreadId !== nativeThreadId) continue;
-            appendIfRunning(toolCallId, owner.tools.get(toolCallId));
+            appendIfRunning(toolCallId, owner.tools.get(toolCallId), true);
+          }
+          if (includeReleased) {
+            for (const toolCallId of explicitlyReleasedDetachedIds) {
+              const owner =
+                (activeContext?.nativeThreadId === nativeThreadId &&
+                activeContext.tools.has(toolCallId)
+                  ? activeContext
+                  : undefined) ?? detached.get(toolCallId);
+              if (owner === undefined || owner.nativeThreadId !== nativeThreadId) continue;
+              appendIfRunning(toolCallId, owner.tools.get(toolCallId), false);
+            }
           }
           return tasks;
         });
@@ -3757,6 +3777,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 taskId,
                 kind: "command" as const,
                 ...(description === undefined ? {} : { description }),
+                ...(backgroundCommandsHold ? { awaited: true as const } : {}),
               },
             ];
           });
@@ -4051,6 +4072,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const active = yield* Ref.get(activeTurn);
           const owners = new Map(yield* Ref.getAndSet(detachedUnawaitedTools, new Map()));
           holdExpiredCommandIds.clear();
+          explicitlyReleasedDetachedIds.clear();
           if (active !== null) {
             for (const toolCallId of active.unawaitedToolCallIds) owners.set(toolCallId, active);
           }
@@ -10922,6 +10944,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               yield* Ref.set(stoppedRunQuarantine, true);
               agentBackgroundWork = null;
               holdExpiredCommandIds.clear();
+              explicitlyReleasedDetachedIds.clear();
               yield* Ref.set(wakeBuffer, []);
               yield* Ref.set(wakeReports, noWakeReports);
               yield* Ref.set(continuationRequested, false);
@@ -11409,6 +11432,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const releaseSilentDetachedAwaitedCommands = Effect.fnUntraced(function* (
           toolCallIds: ReadonlyArray<string>,
         ) {
+          if (backgroundCommandsHold) return;
           const hold = flavor.postSettleCommandHold;
           if (hold === undefined) return;
           const freshIds = toolCallIds.filter((toolCallId) => {
@@ -11793,10 +11817,23 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   !hasDeferredBackgroundWork(context, isRunningCommand)
                 ) {
                   // No longer waited on, but still running: detach it so its runtime survives.
+                  const holdOnSettle: Array<string> = [];
                   for (const tool of context.tools.values()) {
                     if (!isRunningCommand(tool)) continue;
                     context.unawaitedToolCallIds.add(tool.toolCallId);
-                    holdExpiredCommandIds.add(tool.toolCallId);
+                    if (backgroundCommandsHold) {
+                      holdOnSettle.push(tool.toolCallId);
+                    } else {
+                      holdExpiredCommandIds.add(tool.toolCallId);
+                    }
+                  }
+                  if (holdOnSettle.length > 0) {
+                    const awaitedAt = yield* Clock.currentTimeMillis;
+                    yield* Ref.update(detachedAwaitedToolIds, (current) => {
+                      const next = new Map(current);
+                      for (const toolCallId of holdOnSettle) next.set(toolCallId, awaitedAt);
+                      return next;
+                    });
                   }
                   yield* finalizeTurn(context, context.promptSettledStatus ?? "completed");
                   return;
@@ -14029,6 +14066,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     }
                     for (const tool of targetActive) {
                       activeContext!.unawaitedToolCallIds.delete(tool.toolCallId);
+                      explicitlyReleasedDetachedIds.delete(tool.toolCallId);
                     }
                     if (targetDetached.length > 0) {
                       const awaitedAt = yield* Clock.currentTimeMillis;
@@ -14036,6 +14074,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       yield* Ref.update(detachedAwaitedToolIds, (current) => {
                         const next = new Map(current);
                         for (const tool of targetDetached) {
+                          explicitlyReleasedDetachedIds.delete(tool.toolCallId);
                           if (!current.has(tool.toolCallId)) newlyAwaited.push(tool.toolCallId);
                           next.set(tool.toolCallId, awaitedAt);
                         }
@@ -14095,6 +14134,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   }
                   for (const tool of heldActive) {
                     activeContext!.unawaitedToolCallIds.add(tool.toolCallId);
+                    if (backgroundCommandsHold) {
+                      explicitlyReleasedDetachedIds.add(tool.toolCallId);
+                    }
                   }
                   if (heldActive.length > 0) {
                     yield* rearmDeferredFinalize(activeContext!);
@@ -14102,6 +14144,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   }
                   if (heldDetached.length > 0) {
                     const releasedIds = new Set(heldDetached.map((tool) => tool.toolCallId));
+                    if (backgroundCommandsHold) {
+                      for (const toolCallId of releasedIds) {
+                        explicitlyReleasedDetachedIds.add(toolCallId);
+                      }
+                    }
                     yield* Ref.update(detachedAwaitedToolIds, (current) => {
                       const next = new Map(current);
                       for (const toolCallId of releasedIds) next.delete(toolCallId);
@@ -14109,7 +14156,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     });
                     if (activeContext === null) {
                       yield* publishSettledRosterChange((listed) =>
-                        listed.filter((task) => !releasedIds.has(task.taskId)),
+                        backgroundCommandsHold
+                          ? listed.map((task) => {
+                              if (!releasedIds.has(task.taskId)) return task;
+                              const { awaited: _awaited, ...unawaited } = task;
+                              return unawaited;
+                            })
+                          : listed.filter((task) => !releasedIds.has(task.taskId)),
                       );
                     }
                   }

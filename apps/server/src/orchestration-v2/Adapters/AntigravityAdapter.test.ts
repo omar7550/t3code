@@ -3823,6 +3823,75 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect(
+    "keeps a silent detached command awaited when T3CODE_BACKGROUND_COMMANDS_HOLD=1 until explicitly released",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-agy-hold-env-");
+        const agy = yield* openRunningCommand(
+          { WaitMsBeforeAsync: 10000 },
+          {
+            profileDirectory: profile.dir,
+            agentVersion: "1.5.29",
+            holdsFirstPrompt: true,
+            skipInitialUsage: true,
+          },
+        );
+        const turn1 = yield* agy.thread.startTurn("turn 1");
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "assistant_message",
+        );
+        yield* profile.writePlannerStep(0, { status: 3 });
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("11 seconds");
+        assert.equal((yield* turn1.awaitTerminal()).status, "completed");
+
+        yield* TestClock.adjust("3 hours");
+        yield* Effect.yieldNow;
+        assert.deepEqual(
+          agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread
+            .pendingBackgroundTasks,
+          [
+            {
+              taskId: agy.command.toolCallId,
+              kind: "command",
+              description: agy.command.title,
+              awaited: true,
+            },
+          ],
+        );
+
+        const beforeRelease = new Set(agy.harness.eventsOf("provider_thread.updated"));
+        assert.deepEqual(
+          (yield* agy.harness.session.awaitBackgroundTasks!({
+            providerThread: agy.thread.currentProviderThread(),
+            taskIds: [agy.command.toolCallId],
+            awaited: false,
+          })).matched,
+          [agy.command.toolCallId],
+        );
+        const released = yield* agy.harness.awaitEventOf(
+          "provider_thread.updated",
+          (event) => !beforeRelease.has(event),
+        );
+        assert.deepEqual(released.providerThread.pendingBackgroundTasks, [
+          {
+            taskId: agy.command.toolCallId,
+            kind: "command",
+            description: agy.command.title,
+          },
+        ]);
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            layerSession,
+            Layer.succeed(HostProcess.Environment, { T3CODE_BACKGROUND_COMMANDS_HOLD: "1" }),
+          ),
+        ),
+      ),
+  );
+
   it.effect("keeps a detached awaited command awaited across a long follow-up turn", () =>
     Effect.gen(function* () {
       const profile = yield* makeAgyProfile("t3-agy-long-followup-");
